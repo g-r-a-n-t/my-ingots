@@ -1,0 +1,98 @@
+use ingot::{Fork, for_block, mainnet_config}
+use fevm::default_block_env
+
+fn check(_ time: u64, _ fork: Fork, _ target: u64, _ max: u64, _ fraction: u64) {
+    let config = mainnet_config(time).unwrap()
+    let blobs = config.blob_schedule
+    core::assert(config.fork.wire_byte() == fork.wire_byte())
+    core::assert(
+        blobs.target == target && blobs.max == max && blobs.update_fraction == fraction,
+    )
+}
+
+#[test]
+fn mainnet_changes_at_the_first_second_of_each_fork() {
+    core::assert(mainnet_config(1_710_338_134).is_none())
+    check(1_710_338_135, Fork::Cancun, 3, 6, 3_338_477)
+    check(1_746_612_310, Fork::Cancun, 3, 6, 3_338_477)
+    check(1_746_612_311, Fork::Prague, 6, 9, 5_007_716)
+    check(1_764_798_550, Fork::Prague, 6, 9, 5_007_716)
+    check(1_764_798_551, Fork::Osaka, 6, 9, 5_007_716)
+}
+
+#[test]
+fn mainnet_osaka_changes_blob_limits_twice() {
+    check(1_765_290_070, Fork::Osaka, 6, 9, 5_007_716)
+    check(1_765_290_071, Fork::Osaka, 10, 15, 8_346_193)
+    check(1_767_747_670, Fork::Osaka, 10, 15, 8_346_193)
+    check(1_767_747_671, Fork::Osaka, 14, 21, 11_684_671)
+}
+
+#[test]
+fn block_selection_checks_chain_and_timestamp_before_narrowing() {
+    var block = default_block_env()
+    block.timestamp = 1_764_798_551
+    block.chainid = 5
+    core::assert(for_block(block).is_none())
+    block.chainid = 1
+    core::assert(for_block(block).unwrap().tx_gas_limit_cap == 16_777_216)
+    block.timestamp += 1 << 64
+    core::assert(for_block(block).is_none())
+}
+
+#[test]
+fn snapshot_schedule_includes_only_remaining_transitions() {
+    core::assert(ingot::schedule_from(ingot::CANCUN - 1).is_none())
+    for start in [ingot::CANCUN, ingot::PRAGUE, ingot::OSAKA, ingot::BPO1, ingot::BPO2] {
+        let schedule = ingot::schedule_from(start).unwrap()
+        for time in [start, ingot::PRAGUE, ingot::OSAKA, ingot::BPO1, ingot::BPO2] {
+            if time >= start {
+                let actual = schedule.config_at(time)
+                let expected = mainnet_config(time).unwrap()
+                core::assert(actual.fork.wire_byte() == expected.fork.wire_byte())
+                core::assert(actual.blob_schedule.max == expected.blob_schedule.max)
+            }
+        }
+    }
+}
+
+#[test]
+fn header_blob_fee_uses_the_active_osaka_schedule() {
+    // Hold excess blob gas constant. The update fraction alone changes
+    // the base fee on the first BPO2 block.
+    var header = ingot::Header {
+        parent_hash: 0,
+        ommers_hash: 0,
+        coinbase: 0,
+        state_root: 0,
+        transactions_root: 0,
+        receipt_root: 0,
+        bloom: fevm::Bloom::new(),
+        difficulty: 0,
+        number: 100,
+        gas_limit: 30_000_000,
+        gas_used: 0,
+        timestamp: ingot::BPO2 - 1,
+        extra_data: core::MemBuffer::empty(),
+        prev_randao: 0,
+        nonce: 0,
+        base_fee_per_gas: 1,
+        withdrawals_root: 0,
+        blob_gas_used: 0,
+        excess_blob_gas: 0xb40000,
+        parent_beacon_block_root: 0,
+        requests_hash: Option::Some(0),
+        block_access_list_hash: Option::None,
+        slot_number: Option::None,
+        hash: 0,
+    }
+    let (before, first) = ingot::for_header(header).unwrap()
+    core::assert(
+        first.chainid == 1 && first.blobbasefee == 4 && before.blob_schedule.max == 15,
+    )
+    header.timestamp += 1
+    let (after, second) = ingot::for_header(header).unwrap()
+    core::assert(
+        second.chainid == 1 && second.blobbasefee == 2 && after.blob_schedule.max == 21,
+    )
+}

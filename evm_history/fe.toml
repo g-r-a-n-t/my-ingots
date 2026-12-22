@@ -1,0 +1,9 @@
+[ingot]
+name = "evm_history"
+version = "0.1.0"
+target = "native"
+
+[dependencies]
+fevm = { path = "../target/fevm/ingots/evm", allow_unsafe = true }
+fevm_precompiles = { path = "../target/fevm/ingots/precompiles", allow_unsafe = true }
+fevm_chain = { path = "../target/fevm/ingots/chain", allow_unsafe = true }

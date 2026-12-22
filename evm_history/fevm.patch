@@ -1,0 +1,1407 @@
+diff --git a/README.md b/README.md
+index 8afbb7c918358344853eadef8c71fb965dc3c5d8..6ecd02d49b469bf013fec3ba9c210711c8b693fa 100644
+--- a/README.md
++++ b/README.md
+@@ -9,6 +9,14 @@ Amsterdam state tests of execution-spec-tests `tests@v21.0.2`. It also drives
+ Fe's native compiler, standard library and language development with a real
+ systems program.
+
++Historical execution is experimental. Select `Config::cancun()` or
++`Config::prague()` for earlier post-Dencun blocks. The conformance totals
++above apply to Osaka and Amsterdam. There is no pre-Cancun interpreter.
++Supply the correct pre-state, block environment and any protocol contract
++deployments at a fork boundary. Set the blob schedule separately for Osaka
++BPO1 and BPO2. A replay should call `set_config` before the first transaction
++of each block or use a timestamp-based `Schedule` with `Chain`.
++
+ ## Layout
+
+ The repo is a Fe workspace:
+@@ -54,7 +62,7 @@ native/out/toolchain/bin/fe build . --backend native --ingot fevm -O 2 --out-dir
+
+ ## CLI
+
+-`fevm [--fork osaka|amsterdam|bogota[+EIP|-EIP]...] <hex-bytecode> [hex-calldata]`
++`fevm [--fork cancun|prague|osaka|amsterdam|bogota[+EIP|-EIP]...] <hex-bytecode> [hex-calldata]`
+ runs the code once in an empty world with default call and block values, by
+ the rules of the fork or pin it names (Osaka without `--fork`). It prints the returned bytes, or
+ the top of the stack as a 32-byte word, or `empty`. On failure it prints the
+@@ -137,8 +145,8 @@ back.
+ An invalid transaction changes nothing and returns a receipt whose
+ `invalid` field names the reason. A valid one buys its gas, increments the
+ sender's nonce, warms the sender, recipient, coinbase, precompiles and access
+-list, applies its authorizations, runs the call or creation, charges at least
+-the EIP-7623 calldata floor, refunds unused gas and the capped refund, pays the
++list, applies its authorizations, runs the call or creation, applies
++the EIP-7623 calldata floor from Prague, refunds unused gas and the capped refund, pays the
+ priority fee, and deletes self-destructed new accounts and touched empty
+ accounts. The receipt has the status, gas used and refunded, the gas it adds
+ to the block's totals (from Amsterdam, execution gas before refunds and state
+@@ -302,8 +310,11 @@ against the store as it was when the trie was made, so a caller that applies
+ them makes a new trie for the next block.
+
+ The chain has one head: a block whose parent is not the head fails header
+-validation, so side branches and reorganizations are left to a host. Forks
+-before Osaka are not implemented.
++validation, so side branches and reorganizations are left to a host. Headers omit the
++requests hash until Prague. `Header.requests_hash` is an `Option<u256>`.
++For manual decoding, use `decode_block_on(rlp, schedule)` to select the
++EIP-7934 size limit by timestamp. The original `decode_block(rlp)` assumes
++Osaka or later.
+
+ ### Stateless validation
+
+@@ -345,7 +356,7 @@ block used. It uses no file, process, network or clock.
+
+ ### Forks
+
+-`Rules` gives each fork's rules as associated constants. Osaka and Amsterdam
++`Rules` gives each fork's rules as associated constants. Cancun through Amsterdam
+ select their defaults through `FORK`.
+
+ ```fe
+@@ -400,7 +411,7 @@ the new pin. The interpreter reads the resulting `Rules` constants, such as
+ | `BogotaEip8298` | `HegotaDevnet0` with EIP-8298 (SETCODEFROM, 43032fdb) in place of EIP-7851 | `bogota-eip8298`, 3 |
+ | `BogotaProvisional` | `HegotaDevnet0` with EIP-7906, EIP-8250, EIP-4758, EIP-8253 and EIP-8272 | `bogota-provisional`, 4 |
+
+-The session and case bytes 0 and 1 are Osaka and Amsterdam.
++The session and case bytes 0 and 1 are Osaka and Amsterdam. Cancun and Prague use 5 and 6.
+
+ `ingots/evm/src/frame.fe` holds the encoding of a frame transaction, which is RLP with keccak256,
+ behind `FrameTx::decode`, `encode`, `sig_hash` and `tx_hash`.
+diff --git a/ingots/chain/src/chain.fe b/ingots/chain/src/chain.fe
+index b5b362007df53685298f8c49c18c5cb1a39d8b7f..8823df7a159f701da11df27b8cb360ed888ac2e8 100644
+--- a/ingots/chain/src/chain.fe
++++ b/ingots/chain/src/chain.fe
+@@ -104,7 +104,9 @@ pub fn mismatch(_ header: Header, _ output: BlockOutput, transactions_root: u256
+     if output.logs_bloom.words != header.bloom.words { return Option::Some(InvalidBlock::LogsBloom) }
+     if withdrawals_root != header.withdrawals_root { return Option::Some(InvalidBlock::WithdrawalsRoot) }
+     if output.blob_gas_used != header.blob_gas_used { return Option::Some(InvalidBlock::BlobGasUsed) }
+-    if output.requests_hash != header.requests_hash { return Option::Some(InvalidBlock::RequestsHash) }
++    if let Option::Some(expected) = header.requests_hash {
++        if output.requests_hash != expected { return Option::Some(InvalidBlock::RequestsHash) }
++    }
+     if access_list_hash != header.block_access_list_hash { return Option::Some(InvalidBlock::AccessListHash) }
+     Option::None
+ }
+@@ -116,11 +118,26 @@ pub fn mismatch(_ header: Header, _ output: BlockOutput, transactions_root: u256
+ /// ommers, for `checked_env`; or why it is invalid, or an allocation
+ /// failure. Never `Valid`. The header is not yet checked against a parent.
+ pub fn decode_block(_ rlp: MemSpan) -> Result<Import, (Header, MemVec<Withdrawal>, Trie, bool)> {
+-    if rlp.len() > MAX_RLP_BLOCK_SIZE { return Result::Err(Import::Invalid(InvalidBlock::TooLarge)) }
++    decode_block_on(rlp, Schedule::new(Config::osaka()))
++}
++
++/// Like `decode_block`, but apply EIP-7934 only once Osaka has activated.
++/// Check the size before walking the transactions and withdrawals.
++pub fn decode_block_on(_ rlp: MemSpan, _ schedule: Schedule) -> Result<Import, (Header, MemVec<Withdrawal>, Trie, bool)> {
++    if rlp.len() > MAX_RLP_BLOCK_SIZE && schedule.config_at(0).fork.since(Fork::Osaka) {
++        return Result::Err(Import::Invalid(InvalidBlock::TooLarge))
++    }
+     with (rlp) {
+         var items = Decoder::new()
+         let body = mut items.list()
+         let decoded = Header::decode(body.raw())
++        if rlp.len() > MAX_RLP_BLOCK_SIZE {
++            if let Result::Ok(ref header) = decoded {
++                if schedule.config_at(header.timestamp).fork.since(Fork::Osaka) {
++                    return Result::Err(Import::Invalid(InvalidBlock::TooLarge))
++                }
++            }
++        }
+         // Transactions decode as they run, after the header is checked.
+         let transactions = mut body.list()
+         while !transactions.is_empty() { let _ = transactions.raw() }
+@@ -328,7 +345,7 @@ impl Chain {
+     /// and its withdrawals, and compares what they give with its header. An
+     /// invalid block, or one a host failure stops, leaves the chain as it was.
+     pub fn import<T: Tracer>(mut self, _ rlp: MemSpan, _ tracer: mut T) -> Import {
+-        let (header, withdrawals, withdrawals_trie, ommers) = match decode_block(rlp) {
++        let (header, withdrawals, withdrawals_trie, ommers) = match decode_block_on(rlp, self.schedule) {
+             Result::Ok(block) => block,
+             Result::Err(rejected) => return rejected,
+         }
+diff --git a/ingots/chain/src/chain_tests.fe b/ingots/chain/src/chain_tests.fe
+index e88d6b809aa8648293e38f3ff562103f9f280cc6..a09c786f54c344075c1189ee92427aa610658eef 100644
+--- a/ingots/chain/src/chain_tests.fe
++++ b/ingots/chain/src/chain_tests.fe
+@@ -538,3 +538,75 @@ fn bogota_chain_imports_block_with_frame_tx_and_rejects_missing_pq_or_wrong_fork
+     let raw_tx = frame_transaction_with_default_verification()
+     import_frame_tx_block_checks(raw_tx.span(), Config::hegota_devnet_0())
+ }
++
++fn historical_header(_ number: u64, _ parent_hash: u256, _ state: u256) -> MemBuffer {
++    let header = Header {
++        parent_hash, ommers_hash: EMPTY_OMMERS, coinbase: 0, state_root: state,
++        transactions_root: EMPTY_ROOT, receipt_root: EMPTY_ROOT, bloom: Bloom::new(), difficulty: 0,
++        number, gas_limit: 30_000_000, gas_used: 0, timestamp: 12 * number, extra_data: MemBuffer::empty(),
++        prev_randao: 0, nonce: 0, base_fee_per_gas: 1, withdrawals_root: EMPTY_ROOT, blob_gas_used: 0,
++        excess_blob_gas: 0, parent_beacon_block_root: 0,
++        requests_hash: if number < 2 { Option::None } else { Option::Some(EMPTY_REQUESTS_HASH) },
++        block_access_list_hash: Option::None, slot_number: Option::None, hash: 0,
++    }
++    header.encode().unwrap()
++}
++
++fn historical_schedule() -> Schedule {
++    var schedule = Schedule::new(Config::cancun())
++    core::assert(schedule.add(timestamp: 24, Config::prague()))
++    core::assert(schedule.add(timestamp: 36, Config::osaka()))
++    schedule
++}
++
++#[test]
++fn historical_chain_imports_across_both_transitions() {
++    // The request contracts must be present by the first Prague block.
++    // These stand-ins simply return no requests and leave storage unchanged.
++    var world = WorldState::empty()
++    for address in [WITHDRAWAL_REQUESTS_ADDR, CONSOLIDATION_REQUESTS_ADDR] {
++        core::assert(world.set_code(address: address, code: [0 as u8]) == OK)
++    }
++    let expected = state_root(mut world).unwrap()
++    let genesis = Header::decode(historical_header(0, 0, expected).span()).unwrap()
++    var chain = Chain::new(world, historical_schedule(), chain_id: 1, genesis)
++    var tracer = ()
++    for number in [1 as u64, 2, 3] {
++        let header = historical_header(number, chain.head().hash, expected)
++        var rlp = Encoder::new()
++        let body = rlp.begin()
++        rlp.raw(header.span())
++        for _ in 0..3 {
++            let empty = rlp.begin()
++            rlp.end(empty)
++        }
++        rlp.end(body)
++        let encoded = rlp.finish().unwrap()
++        match chain.import(encoded.span(), mut tracer) {
++            Import::Valid(imported) => core::assert(imported.receipts.len() == 0),
++            _ => core::assert(false),
++        }
++        core::assert(chain.head().number == number && chain.head().requests_hash.is_some() == (number >= 2))
++        core::assert(root(mut chain) == expected)
++    }
++}
++
++#[test]
++fn historical_block_size_limit_starts_at_osaka() {
++    // Decoding checks the block envelope before validating its transactions.
++    let payload = MemBuffer::new(8_388_608)
++    let schedule = historical_schedule()
++    for number in [2 as u64, 3] {
++        let header = historical_header(number, 0, EMPTY_ROOT)
++        let bytes = encode_block_with_one_typed_tx(header.span(), payload.span())
++        let accepted = match ingot::chain::decode_block_on(bytes.span(), schedule) {
++            Result::Ok(_) => true,
++            Result::Err(Import::Invalid(InvalidBlock::TooLarge)) => false,
++            _ => {
++                core::assert(false)
++                false
++            },
++        }
++        core::assert(accepted == (number == 2))
++    }
++}
+diff --git a/ingots/chain/src/header.fe b/ingots/chain/src/header.fe
+index c2617ac03aee035f2c1f2eff2295cae8267a9054..9e8e59d849828a62d8842fac15a54337f0c10432 100644
+--- a/ingots/chain/src/header.fe
++++ b/ingots/chain/src/header.fe
+@@ -18,6 +18,9 @@ pub enum HeaderError {
+     Malformed,
+     /// Allocating its extra data failed.
+     Allocation,
++    /// EIP-7685 commits to the execution requests from Prague onward.
++    MissingRequestsHash,
++    UnexpectedRequestsHash,
+     /// From Amsterdam a header has EIP-7928's block access list hash, and
+     /// before it none.
+     MissingAccessListHash,
+@@ -53,7 +56,7 @@ pub enum HeaderError {
+
+ impl Copy for HeaderError {}
+
+-/// A block header from Osaka on. `block_access_list_hash` (EIP-7928) and
++/// A block header from Cancun on. `block_access_list_hash` (EIP-7928) and
+ /// `slot_number` (EIP-7843) are Amsterdam's. The number, gas limit, gas used
+ /// and timestamp are u64s, and the difficulty and base fee u256s, where the
+ /// specification leaves them unbounded or has a U256 timestamp. `hash` is
+@@ -79,7 +82,7 @@ pub struct Header {
+     pub blob_gas_used: u64,
+     pub excess_blob_gas: u64,
+     pub parent_beacon_block_root: u256,
+-    pub requests_hash: u256,
++    pub requests_hash: Option<u256>,
+     pub block_access_list_hash: Option<u256>,
+     pub slot_number: Option<u64>,
+     pub hash: u256,
+@@ -107,9 +110,9 @@ pub fn blob_base_fee(_ excess_blob_gas: u64, update_fraction: u64) -> Option<u25
+ }
+
+ impl Header {
+-    /// Decodes a header from its RLP: Osaka's 21 fields, then Amsterdam's
+-    /// block access list hash and slot number, either of which may be
+-    /// missing for validation to reject.
++    /// Decodes the 20 Cancun fields and any trailing fields. Validation
++    /// checks the presence of Prague's requests hash and Amsterdam's
++    /// block access list hash and slot number against the selected fork.
+     pub fn decode(_ rlp: MemSpan) -> Result<HeaderError, Header> {
+         with (rlp) {
+             var items = Decoder::new()
+@@ -139,7 +142,7 @@ impl Header {
+             let blob_gas_used = fields.u64()
+             let excess_blob_gas = fields.u64()
+             let parent_beacon_block_root = fields.fixed(32)
+-            let requests_hash = fields.fixed(32)
++            let requests_hash = if fields.is_empty() { Option::None } else { Option::Some(fields.fixed(32)) }
+             // A 32-byte string after the requests hash is the block access
+             // list hash; an integer, the slot number without it.
+             var block_access_list_hash: Option<u256> = Option::None
+@@ -168,9 +171,9 @@ impl Header {
+         }
+     }
+
+-    /// The header's RLP, which `decode` decodes back to it: Osaka's 21
+-    /// fields, then the block access list hash and the slot number, each if
+-    /// the header has it, as Amsterdam's has both. `hash` is not encoded;
++    /// The header's RLP, which `decode` decodes back to it: Cancun's 20
++    /// fields, then the requests hash, block access list hash and slot number if
++    /// present. `hash` is not encoded;
+     /// it is keccak256 of the encoding, as for a header made field by field,
+     /// such as a genesis header. The coinbase must be under 2^160, as
+     /// `decode` gives it. None if an allocation fails.
+@@ -198,7 +201,7 @@ impl Header {
+         rlp.uint(self.blob_gas_used as u256)
+         rlp.uint(self.excess_blob_gas as u256)
+         rlp.fixed(self.parent_beacon_block_root, len: 32)
+-        rlp.fixed(self.requests_hash, len: 32)
++        if let Option::Some(hash) = self.requests_hash { rlp.fixed(hash, len: 32) }
+         if let Option::Some(hash) = self.block_access_list_hash { rlp.fixed(hash, len: 32) }
+         if let Option::Some(slot) = self.slot_number { rlp.uint(slot as u256) }
+         rlp.end(list)
+@@ -209,6 +212,11 @@ impl Header {
+     /// force at its timestamp, in the specification's order: the fields
+     /// the fork has, then `validate_header`'s rules.
+     pub fn validate(self, _ parent: Header, _ config: Config) -> Result<HeaderError, ()> {
++        let prague = config.fork.since(Fork::Prague)
++        if self.requests_hash.is_some() != prague {
++            return Result::Err(if prague { HeaderError::MissingRequestsHash }
++                else { HeaderError::UnexpectedRequestsHash })
++        }
+         let amsterdam = config.fork.since(Fork::Amsterdam)
+         if self.block_access_list_hash.is_some() != amsterdam {
+             return Result::Err(if amsterdam { HeaderError::MissingAccessListHash }
+@@ -234,7 +242,7 @@ impl Header {
+                 Option::Some(fee) => fee <= u256::max() / 16 && parent.base_fee_per_gas > 16 * fee,
+                 Option::None => false,
+             }
+-            excess = if reserved {
++            excess = if config.fork.since(Fork::Osaka) && reserved {
+                 parent.excess_blob_gas as u128
+                     + parent.blob_gas_used as u128 * (blobs.max - blobs.target) as u128 / blobs.max as u128
+             } else {
+diff --git a/ingots/chain/src/header_tests.fe b/ingots/chain/src/header_tests.fe
+index 05c39829a37d7a51d098fcb3d59669e82e07d98a..6fa1cbfe5aa64c32a71e7c6d8db3ab8437dfc298 100644
+--- a/ingots/chain/src/header_tests.fe
++++ b/ingots/chain/src/header_tests.fe
+@@ -28,6 +28,8 @@ fn verdict(_ result: Result<HeaderError, ()>) -> u8 {
+         Result::Err(HeaderError::Nonce) => 15,
+         Result::Err(HeaderError::OmmersHash) => 16,
+         Result::Err(HeaderError::ParentHash) => 17,
++        Result::Err(HeaderError::MissingRequestsHash) => 18,
++        Result::Err(HeaderError::UnexpectedRequestsHash) => 19,
+     }
+ }
+
+@@ -83,7 +85,7 @@ fn header_decodes_osaka_headers() {
+     core::assert(block.base_fee_per_gas == 0x2a && block.blob_gas_used == 0x020000 && block.excess_blob_gas == 0x360000)
+     core::assert(block.withdrawals_root == 0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421)
+     core::assert(block.parent_beacon_block_root == 0)
+-    core::assert(block.requests_hash == 0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855)
++    core::assert(block.requests_hash.unwrap() == 0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855)
+     core::assert(block.block_access_list_hash.is_none() && block.slot_number.is_none())
+     // The genesis's extra data is the byte 00.
+     core::assert(parent.extra_data.len() == 1 && parent.extra_data[0] == 0)
+@@ -253,10 +255,9 @@ fn header_rejects_each_rule() {
+
+ #[test]
+ fn header_rejects_malformed_rlp() {
+-    // The Osaka block above re-encoded with one change: 20 fields; a
++    // The Osaka block above re-encoded with one change: a
+     // 255-byte bloom; a number of 2^64; a 19-byte coinbase; a 7-byte nonce;
+     // a list after the requests hash; a byte after the header.
+-    core::assert(malformed("0xf9023da0f524cbe964298fe0fb1aaa82208e593d2152f6c44c88878df5b27b76038448b0a01dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347942adc25665018aa1fe0e6bc666dac8fc2697ff9baa08d4270bf75825f1062a144f7cd67ebf884daa8daa8d413c0a8a2922cbd4b68b1a0deb3bf2f1be483b9c5d8b3accada21d6a3a8478dde7ec19a8e63fd07b47a40efa0a5ca6f0ba985abff77f091ae13b5077613972f2f4aff28b45229f5726a3e59e6b901000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080018407270e00825aa98203e800a0000000000000000000000000000000000000000000000000000000000000000088000000000000000007a056e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b4218083140000a00000000000000000000000000000000000000000000000000000000000000000"))
+     core::assert(malformed("0xf9025ca0f524cbe964298fe0fb1aaa82208e593d2152f6c44c88878df5b27b76038448b0a01dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347942adc25665018aa1fe0e6bc666dac8fc2697ff9baa08d4270bf75825f1062a144f7cd67ebf884daa8daa8d413c0a8a2922cbd4b68b1a0deb3bf2f1be483b9c5d8b3accada21d6a3a8478dde7ec19a8e63fd07b47a40efa0a5ca6f0ba985abff77f091ae13b5077613972f2f4aff28b45229f5726a3e59e6b8ff00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080018407270e00825aa98203e800a0000000000000000000000000000000000000000000000000000000000000000088000000000000000007a056e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b4218083140000a00000000000000000000000000000000000000000000000000000000000000000a0e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+     core::assert(malformed("0xf90267a0f524cbe964298fe0fb1aaa82208e593d2152f6c44c88878df5b27b76038448b0a01dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347942adc25665018aa1fe0e6bc666dac8fc2697ff9baa08d4270bf75825f1062a144f7cd67ebf884daa8daa8d413c0a8a2922cbd4b68b1a0deb3bf2f1be483b9c5d8b3accada21d6a3a8478dde7ec19a8e63fd07b47a40efa0a5ca6f0ba985abff77f091ae13b5077613972f2f4aff28b45229f5726a3e59e6b901000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080890100000000000000008407270e00825aa98203e800a0000000000000000000000000000000000000000000000000000000000000000088000000000000000007a056e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b4218083140000a00000000000000000000000000000000000000000000000000000000000000000a0e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+     core::assert(malformed("0xf9025da0f524cbe964298fe0fb1aaa82208e593d2152f6c44c88878df5b27b76038448b0a01dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347932adc25665018aa1fe0e6bc666dac8fc2697ff9a08d4270bf75825f1062a144f7cd67ebf884daa8daa8d413c0a8a2922cbd4b68b1a0deb3bf2f1be483b9c5d8b3accada21d6a3a8478dde7ec19a8e63fd07b47a40efa0a5ca6f0ba985abff77f091ae13b5077613972f2f4aff28b45229f5726a3e59e6b901000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080018407270e00825aa98203e800a0000000000000000000000000000000000000000000000000000000000000000088000000000000000007a056e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b4218083140000a00000000000000000000000000000000000000000000000000000000000000000a0e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+@@ -352,3 +353,28 @@ fn header_encodes_what_it_decodes() {
+     let decoded = Header::decode(rlp.span()).unwrap()
+     core::assert(same_header(decoded, hashed_alone) && decoded.slot_number.is_none())
+ }
++
++#[test]
++fn historical_header_requires_requests_only_from_prague() {
++    // The same 20-field encoding is a complete Cancun header and a
++    // truncated Prague header. Preserve the exact wire hash on round-trip.
++    var block = header("0xf9023da0f524cbe964298fe0fb1aaa82208e593d2152f6c44c88878df5b27b76038448b0a01dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347942adc25665018aa1fe0e6bc666dac8fc2697ff9baa08d4270bf75825f1062a144f7cd67ebf884daa8daa8d413c0a8a2922cbd4b68b1a0deb3bf2f1be483b9c5d8b3accada21d6a3a8478dde7ec19a8e63fd07b47a40efa0a5ca6f0ba985abff77f091ae13b5077613972f2f4aff28b45229f5726a3e59e6b901000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080018407270e00825aa98203e800a0000000000000000000000000000000000000000000000000000000000000000088000000000000000007a056e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b4218083140000a00000000000000000000000000000000000000000000000000000000000000000")
++    core::assert(block.requests_hash.is_none() && round_trips(block))
++    let parent = osaka_genesis()
++    core::assert(rejected(block, parent, Config::prague(), HeaderError::MissingRequestsHash))
++    core::assert(rejected(osaka_block(), parent, Config::cancun(), HeaderError::UnexpectedRequestsHash))
++    block.excess_blob_gas = parent.excess_blob_gas - 3 * 131_072
++    core::assert(valid(block, parent, Config::cancun()))
++    core::assert(valid(osaka_block(), parent, Config::prague()))
++}
++
++#[test]
++fn historical_header_enables_reserve_price_only_at_osaka() {
++    let parent = osaka_reserve_genesis()
++    var block = osaka_reserve_block()
++    core::assert(valid(block, parent, Config::osaka()))
++    core::assert(rejected(block, parent, Config::prague(), HeaderError::ExcessBlobGas))
++    block.excess_blob_gas = parent.excess_blob_gas - 6 * 131_072
++    core::assert(valid(block, parent, Config::prague()))
++    core::assert(rejected(block, parent, Config::osaka(), HeaderError::ExcessBlobGas))
++}
+diff --git a/ingots/chain/src/lib.fe b/ingots/chain/src/lib.fe
+index 228e7179f7eb34243cf70c546ff01a46a5218ae8..800982c36fe4dc2586a96e5e1e19b13bf75f9030 100644
+--- a/ingots/chain/src/lib.fe
++++ b/ingots/chain/src/lib.fe
+@@ -9,7 +9,7 @@ pub use receipt::encode_receipt
+ pub use trie::{Trie, state_root}
+ pub use state_trie::{NodeChanges, NodeError, NodePath, NodeSource, Nodes, StateTrie, TrieFault, world_account}
+ pub use chain::{
+-    Chain, HostFailure, Import, Imported, InvalidBlock, Ran, checked_env, decode_block, mismatch, run,
++    Chain, HostFailure, Import, Imported, InvalidBlock, Ran, checked_env, decode_block, decode_block_on, mismatch, run,
+     run_with_zero_nonce_accounts, write_changes,
+ }
+ pub use witness::{Lack, Validated, Verdict, Witness, validate}
+diff --git a/ingots/chain/src/transaction.fe b/ingots/chain/src/transaction.fe
+index 0ed0c0ecfbd51950837cb60e4da868ddd560ede9..26ba453972bf635a8946f970ed5bff0fb2aabc62 100644
+--- a/ingots/chain/src/transaction.fe
++++ b/ingots/chain/src/transaction.fe
+@@ -43,6 +43,7 @@ pub fn decode_transaction(_ bytes: MemSpan) -> Result<TxError, (TxRequest, u256)
+ /// has EIP-8141 type 6 frame transactions (whose hash is `frameTransactionHash`).
+ pub fn decode_transaction_at(fork: Fork, _ bytes: MemSpan) -> Result<TxError, (TxRequest, u256)> {
+     if bytes.len() == 0 { return Result::Err(TxError::Malformed) }
++    if bytes[0] == TX_SET_CODE && !fork.since(Fork::Prague) { return Result::Err(TxError::UnknownType) }
+     if bytes[0] == TX_FRAME {
+         if !fork.frame_tx() { return Result::Err(TxError::UnknownType) }
+         return match fork {
+diff --git a/ingots/chain/src/transaction_tests.fe b/ingots/chain/src/transaction_tests.fe
+index 644988f99ea740d5e11ed3c2dc87e57a0ca46a3e..5cc1a1626ecc718e00429f71534d6168b4507ca7 100644
+--- a/ingots/chain/src/transaction_tests.fe
++++ b/ingots/chain/src/transaction_tests.fe
+@@ -125,7 +125,12 @@ fn transaction_decodes_blob_hashes() {
+ fn transaction_decodes_authorizations() {
+     // prague/eip7702_set_code_tx/ext_code_on_chain_delegating_set_code,
+     // not_self_sponsored: two authorities delegating to each other.
+-    let (request, hash) = transaction("0x04f9011d01808007840100000094cae4f596622c387515918c4f1c494d75e17797b28080c0f8b7f85a8094c0f6dc9e5836f54caadbf59cc69346c508e1992b8001a0ee4589f31c1fa2581fc9d9877cccd6a5a17ed26e94be1fda8d5b7551a9a5f960a0682b76a7f23b5c77f6855b60de2c921044e4fac11f379fdbf8ed58b8f719ea12f8598094f36afef4dcb45e52f80cb039335952f77cec89608080a073d5dcbc38e5026ab0ffab6f54fe9278d102214472f4e3853240eb1ee3354a0c9fe0914e1cad5c2a1e408c1fd6f10596f6e3561a352a316ed95028cb1258771580a0a035c28ed3c11b8da87a7a4665a096272950407b006e7d1bc8fe1882360e8f94a026fd6a2f34d096bf78972f646a0cced6ded2d93a548681b345ed7846d447e064")
++    let bytes = decode_hex("0x04f9011d01808007840100000094cae4f596622c387515918c4f1c494d75e17797b28080c0f8b7f85a8094c0f6dc9e5836f54caadbf59cc69346c508e1992b8001a0ee4589f31c1fa2581fc9d9877cccd6a5a17ed26e94be1fda8d5b7551a9a5f960a0682b76a7f23b5c77f6855b60de2c921044e4fac11f379fdbf8ed58b8f719ea12f8598094f36afef4dcb45e52f80cb039335952f77cec89608080a073d5dcbc38e5026ab0ffab6f54fe9278d102214472f4e3853240eb1ee3354a0c9fe0914e1cad5c2a1e408c1fd6f10596f6e3561a352a316ed95028cb1258771580a0a035c28ed3c11b8da87a7a4665a096272950407b006e7d1bc8fe1882360e8f94a026fd6a2f34d096bf78972f646a0cced6ded2d93a548681b345ed7846d447e064").unwrap()
++    core::assert(match decode_transaction_at(fork: Fork::Cancun, bytes.span()) {
++        Result::Err(TxError::UnknownType) => true,
++        _ => false,
++    })
++    let (request, hash) = decode_transaction_at(fork: Fork::Prague, bytes.span()).unwrap()
+     let env = request.env
+     core::assert(hash == 0xf28f8f59f0dba5174c77aefd3279aeb47a6c643fb82d756a6a8c4318acb5e967)
+     core::assert(env.kind == TX_SET_CODE && env.to == 0xcae4f596622c387515918c4f1c494d75e17797b2)
+diff --git a/ingots/chain/src/witness.fe b/ingots/chain/src/witness.fe
+index c60b7c61575219aafde401c0e769a744f9fe1606..7fcb95a0bfb46407b5deb2b9909276c2e504988b 100644
+--- a/ingots/chain/src/witness.fe
++++ b/ingots/chain/src/witness.fe
+@@ -6,7 +6,7 @@ use fevm::status::ERR_STATE_UNAVAILABLE
+ use fevm::trace::Tracer
+ use fevm_rlp::Decoder
+ use ingot::chain::{
+-    ALLOCATION, HostFailure, Import, InvalidBlock, checked_env, decode_block, mismatch, run_with_zero_nonce_accounts,
++    ALLOCATION, HostFailure, Import, InvalidBlock, checked_env, decode_block_on, mismatch, run_with_zero_nonce_accounts,
+     write_changes,
+ }
+ use ingot::header::{Header, HeaderError}
+@@ -205,7 +205,7 @@ fn rejected(_ import: Import, lack: Option<Lack>) -> Verdict {
+ /// header. The witness is left with what the validation read marked.
+ pub fn validate<T: Tracer>(_ rlp: MemSpan, parent_hash: u256, _ witness: mut Witness, schedule: Schedule,
+                            chain_id: u256, _ tracer: mut T) -> Verdict {
+-    let (header, withdrawals, withdrawals_trie, ommers) = match decode_block(rlp) {
++    let (header, withdrawals, withdrawals_trie, ommers) = match decode_block_on(rlp, schedule) {
+         Result::Ok(block) => block,
+         Result::Err(import) => return rejected(import, lack: Option::None),
+     }
+diff --git a/ingots/evm/src/block.fe b/ingots/evm/src/block.fe
+index b1c73bfe6258ec0f81314b6cc2155fdeb4840457..2782afc91b3ade1205de4c27259adb17768da847 100644
+--- a/ingots/evm/src/block.fe
++++ b/ingots/evm/src/block.fe
+@@ -227,7 +227,9 @@ impl<S: StateSource> Block<S> {
+                 if bumped != OK { block.fail(BlockError::Host(bumped)) }
+             }
+             let _ = block.system_call(BEACON_ROOTS, word_input(parent_beacon_block_root))
+-            let _ = block.system_call(HISTORY_STORAGE, word_input(parent_hash))
++            if block.fork().since(Fork::Prague) {
++                let _ = block.system_call(HISTORY_STORAGE, word_input(parent_hash))
++            }
+             block.evm.clear_created_earlier()
+         }
+         block
+@@ -285,7 +287,7 @@ impl<S: StateSource> Block<S> {
+         self.cumulative_gas_used += receipt.gas_used
+         receipt.cumulative_gas_used = self.cumulative_gas_used
+         self.bloom.add_logs(receipt.logs)
+-        self.collect_deposits(receipt.logs)
++        if self.fork().since(Fork::Prague) { self.collect_deposits(receipt.logs) }
+         receipt
+     }
+
+@@ -361,11 +363,13 @@ impl<S: StateSource> Block<S> {
+             block.fail(BlockError::Host(credited))
+         }
+         var requests: MemVec<MemBuffer> = MemVec::new()
+-        let deposits = core::mem::replace(mut block.deposits, MemBuffer::empty())
+-        block.add_request(mut requests, kind: DEPOSIT_REQUEST, deposits.span())
+-        block.evm.clear_created_earlier()
+-        block.collect_requests(mut requests, kind: WITHDRAWAL_REQUEST, from: WITHDRAWAL_REQUESTS)
+-        block.collect_requests(mut requests, kind: CONSOLIDATION_REQUEST, from: CONSOLIDATION_REQUESTS)
++        if block.fork().since(Fork::Prague) {
++            let deposits = core::mem::replace(mut block.deposits, MemBuffer::empty())
++            block.add_request(mut requests, kind: DEPOSIT_REQUEST, deposits.span())
++            block.evm.clear_created_earlier()
++            block.collect_requests(mut requests, kind: WITHDRAWAL_REQUEST, from: WITHDRAWAL_REQUESTS)
++            block.collect_requests(mut requests, kind: CONSOLIDATION_REQUEST, from: CONSOLIDATION_REQUESTS)
++        }
+         if block.evm.config().fork.since(Fork::Amsterdam) {
+             block.collect_requests(mut requests, kind: BUILDER_DEPOSIT_REQUEST, from: BUILDER_DEPOSIT_REQUESTS)
+             block.collect_requests(mut requests, kind: BUILDER_EXIT_REQUEST, from: BUILDER_EXIT_REQUESTS)
+diff --git a/ingots/evm/src/cli.fe b/ingots/evm/src/cli.fe
+index 060dfba870a94e6573cc2875bb2367560b6df990..6a55505f14d6bccdc5afd9b19dc12a46b34ab1b4 100644
+--- a/ingots/evm/src/cli.fe
++++ b/ingots/evm/src/cli.fe
+@@ -70,7 +70,7 @@ pub fn run() -> i32 uses (args: Args, input: mut Stdin, out: mut Stdout) {
+ }
+
+ fn usage() -> i32 uses (text: mut MemBuffer) {
+-    "usage: fevm [--fork osaka|amsterdam|bogota[+EIP|-EIP]...] <hex-bytecode> [hex-calldata] | fevm serve\n".fmt(mut text)
++    "usage: fevm [--fork cancun|prague|osaka|amsterdam|bogota[+EIP|-EIP]...] <hex-bytecode> [hex-calldata] | fevm serve\n".fmt(mut text)
+     ERR_USAGE
+ }
+
+diff --git a/ingots/evm/src/evm.fe b/ingots/evm/src/evm.fe
+index fa25c6853010057bbfed6f470ac890bb24a6446b..b1a2c79a826cd955dc66d48e4748c1f87ff5ae19 100644
+--- a/ingots/evm/src/evm.fe
++++ b/ingots/evm/src/evm.fe
+@@ -1,7 +1,7 @@
+ use core::{MemVec, Result}
+ use ingot::access::AccessRecorder
+ use ingot::changes::BlockChanges
+-use ingot::fork::{Amsterdam, BogotaEip8298, BogotaProvisional, Fork, HegotaDevnet0, Osaka}
++use ingot::fork::{Amsterdam, BogotaEip8298, BogotaProvisional, Cancun, Fork, HegotaDevnet0, Osaka, Prague}
+ use ingot::frame::ProofVerifiers
+ use ingot::processor::{Capacity, Receipt, TxRequest, Withdrawal, apply, bump_zero_nonce_accounts, checked, system_call, withdraw}
+ use ingot::source::StateSource
+@@ -72,6 +72,8 @@ impl<S: StateSource> Evm<S> {
+     pub fn validate(mut self, _ request: TxRequest, _ block: BlockEnv) -> Result<i32, i32> {
+         let available = Capacity::of(block, self.config)
+         let checked = match self.config.fork {
++            Fork::Cancun => checked<Cancun>(mut self.tx, request, block, self.config, available),
++            Fork::Prague => checked<Prague>(mut self.tx, request, block, self.config, available),
+             Fork::Osaka => checked<Osaka>(mut self.tx, request, block, self.config, available),
+             Fork::Amsterdam => checked<Amsterdam>(mut self.tx, request, block, self.config, available),
+             Fork::HegotaDevnet0 => checked<HegotaDevnet0>(mut self.tx, request, block, self.config, available),
+@@ -105,6 +107,8 @@ impl<S: StateSource> Evm<S> {
+         let recording = self.tx.access().recording()
+         if !commit { self.tx.access().set_recording(false) }
+         let receipt = match self.config.fork {
++            Fork::Cancun => apply<Cancun>(mut self.tx, request, block, self.config, available, mut tracer, commit),
++            Fork::Prague => apply<Prague>(mut self.tx, request, block, self.config, available, mut tracer, commit),
+             Fork::Osaka => apply<Osaka>(mut self.tx, request, block, self.config, available, mut tracer, commit),
+             Fork::Amsterdam => apply<Amsterdam>(mut self.tx, request, block, self.config, available, mut tracer, commit),
+             Fork::HegotaDevnet0 => apply<HegotaDevnet0>(mut self.tx, request, block, self.config, available, mut tracer, commit),
+@@ -134,6 +138,8 @@ impl<S: StateSource> Evm<S> {
+
+     pub(ingot) fn system_call(mut self, target: u256, _ data: own InputData, _ block: BlockEnv) -> ExecutionResult {
+         match self.config.fork {
++            Fork::Cancun => system_call<Cancun>(mut self.tx, target, data, block, self.config),
++            Fork::Prague => system_call<Prague>(mut self.tx, target, data, block, self.config),
+             Fork::Osaka => system_call<Osaka>(mut self.tx, target, data, block, self.config),
+             Fork::Amsterdam => system_call<Amsterdam>(mut self.tx, target, data, block, self.config),
+             Fork::HegotaDevnet0 => system_call<HegotaDevnet0>(mut self.tx, target, data, block, self.config),
+@@ -144,6 +150,8 @@ impl<S: StateSource> Evm<S> {
+
+     pub(ingot) fn withdraw(mut self, _ withdrawals: MemVec<Withdrawal>) -> i32 {
+         match self.config.fork {
++            Fork::Cancun => withdraw<Cancun>(mut self.tx, withdrawals, self.config),
++            Fork::Prague => withdraw<Prague>(mut self.tx, withdrawals, self.config),
+             Fork::Osaka => withdraw<Osaka>(mut self.tx, withdrawals, self.config),
+             Fork::Amsterdam => withdraw<Amsterdam>(mut self.tx, withdrawals, self.config),
+             Fork::HegotaDevnet0 => withdraw<HegotaDevnet0>(mut self.tx, withdrawals, self.config),
+@@ -154,6 +162,8 @@ impl<S: StateSource> Evm<S> {
+
+     pub(ingot) fn bump_zero_nonce_accounts(mut self, _ accounts: MemVec<u256>) -> i32 {
+         match self.config.fork {
++            Fork::Cancun => bump_zero_nonce_accounts<Cancun>(mut self.tx, accounts, self.config),
++            Fork::Prague => bump_zero_nonce_accounts<Prague>(mut self.tx, accounts, self.config),
+             Fork::Osaka => bump_zero_nonce_accounts<Osaka>(mut self.tx, accounts, self.config),
+             Fork::Amsterdam => bump_zero_nonce_accounts<Amsterdam>(mut self.tx, accounts, self.config),
+             Fork::HegotaDevnet0 => bump_zero_nonce_accounts<HegotaDevnet0>(mut self.tx, accounts, self.config),
+diff --git a/ingots/evm/src/fork.fe b/ingots/evm/src/fork.fe
+index ec31e5f4922f161b28eed3ee6ab9ca81541eff6d..df455a62025e1886f662f54044525e6a549142ae 100644
+--- a/ingots/evm/src/fork.fe
++++ b/ingots/evm/src/fork.fe
+@@ -10,6 +10,8 @@ use ingot::frame::{
+
+ /// A hard fork or a pin, which a host selects in `Config`.
+ pub enum Fork {
++    Cancun,
++    Prague,
+     Osaka,
+     // Glamsterdam's execution layer (EIP-7773).
+     Amsterdam,
+@@ -25,6 +27,9 @@ pub enum Fork {
+ impl Copy for Fork {}
+
+ // The fevm session and native case selectors.
++// Wire values are stable across releases, independent of activation order.
++const FORK_CANCUN: u8 = 5
++const FORK_PRAGUE: u8 = 6
+ const FORK_OSAKA: u8 = 0
+ const FORK_AMSTERDAM: u8 = 1
+ const FORK_HEGOTA_DEVNET_0: u8 = 2
+@@ -35,6 +40,8 @@ impl Fork {
+     /// The selector stored in session requests and native test cases.
+     pub const fn wire_byte(self) -> u8 {
+         match self {
++            Fork::Cancun => FORK_CANCUN,
++            Fork::Prague => FORK_PRAGUE,
+             Fork::Osaka => FORK_OSAKA,
+             Fork::Amsterdam => FORK_AMSTERDAM,
+             Fork::HegotaDevnet0 => FORK_HEGOTA_DEVNET_0,
+@@ -46,6 +53,8 @@ impl Fork {
+     /// The fork selected by a session request or native test case.
+     pub const fn from_wire_byte(_ byte: u8) -> Option<Self> {
+         match byte {
++            FORK_CANCUN => Option::Some(Fork::Cancun),
++            FORK_PRAGUE => Option::Some(Fork::Prague),
+             FORK_OSAKA => Option::Some(Fork::Osaka),
+             FORK_AMSTERDAM => Option::Some(Fork::Amsterdam),
+             FORK_HEGOTA_DEVNET_0 => Option::Some(Fork::HegotaDevnet0),
+@@ -55,8 +64,16 @@ impl Fork {
+         }
+     }
+
++    /// EIP-2537 adds the BLS precompiles at Prague, EIP-7951 adds P256VERIFY at Osaka.
++    pub fn is_precompile(self, _ address: u256) -> bool {
++        if address == 0x100 { return self.since(Fork::Osaka) }
++        address >= 1 && address <= if self.since(Fork::Prague) { 0x11 } else { 0x0a }
++    }
++
+     pub(ingot) const fn eip_ids(self) -> ClaimSet {
+         match self {
++            Fork::Cancun => Cancun::EIP_IDS,
++            Fork::Prague => Prague::EIP_IDS,
+             Fork::Osaka => Osaka::EIP_IDS,
+             Fork::Amsterdam => Amsterdam::EIP_IDS,
+             Fork::HegotaDevnet0 => HegotaDevnet0::EIP_IDS,
+@@ -69,20 +86,24 @@ impl Fork {
+     // the rules a pin adds are asked through their own `Rules` constants.
+     const fn ordinal(self) -> u8 {
+         match self {
+-            Fork::Osaka => 0,
+-            Fork::Amsterdam => 1,
+-            Fork::HegotaDevnet0 => 2,
+-            Fork::BogotaEip8298 => 2,
+-            Fork::BogotaProvisional => 2,
++            Fork::Cancun => 0,
++            Fork::Prague => 1,
++            Fork::Osaka => 2,
++            Fork::Amsterdam => 3,
++            Fork::HegotaDevnet0 => 4,
++            Fork::BogotaEip8298 => 4,
++            Fork::BogotaProvisional => 4,
+         }
+     }
+
+-    /// Whether this is `fork` or a later one, for Osaka and Amsterdam only. Between pins the answer
++    /// Whether this is `fork` or a later one, for Cancun through Amsterdam. Between pins the answer
+     /// is always yes, so a rule of a later proposal is asked through its `Rules` constant.
+     pub const fn since(self, _ fork: Fork) -> bool { self.ordinal() >= fork.ordinal() }
+
+     const fn proposal_settings(self) -> ProposalSettings {
+         match self {
++            Fork::Cancun => proposal_settings<Cancun>(),
++            Fork::Prague => proposal_settings<Prague>(),
+             Fork::Osaka => proposal_settings<Osaka>(),
+             Fork::Amsterdam => proposal_settings<Amsterdam>(),
+             Fork::HegotaDevnet0 => proposal_settings<HegotaDevnet0>(),
+@@ -132,6 +153,13 @@ const fn proposal_settings<R: Rules>() -> ProposalSettings {
+ /// proposal are off or zero until a pin includes the corresponding revision.
+ pub trait Rules {
+     const FORK: Fork
++    // EIP-7702 and EIP-7623.
++    const SET_CODE: bool = Self::FORK.since(Fork::Prague)
++    const CALLDATA_FLOOR: bool = Self::FORK.since(Fork::Prague)
++    // EIP-7939, EIP-7823 with EIP-7883, and EIP-7594.
++    const CLZ: bool = Self::FORK.since(Fork::Osaka)
++    const BOUNDED_MODEXP: bool = Self::FORK.since(Fork::Osaka)
++    const BLOB_TX_LIMIT: bool = Self::FORK.since(Fork::Osaka)
+     // EIP-7843: SLOTNUM pushes the slot number.
+     const SLOTNUM: bool = Self::FORK.since(Fork::Amsterdam)
+     // EIP-8024: DUPN, SWAPN and EXCHANGE reach stack words past the
+@@ -247,6 +275,12 @@ pub trait Proposal {
+     const ADDRESSES: ClaimSet = [NO_CLAIM; CLAIM_CAPACITY]
+ }
+
++pub struct Cancun {}
++impl Rules for Cancun { const FORK: Fork = Fork::Cancun }
++
++pub struct Prague {}
++impl Rules for Prague { const FORK: Fork = Fork::Prague }
++
+ pub struct Osaka {}
+ impl Rules for Osaka { const FORK: Fork = Fork::Osaka }
+
+diff --git a/ingots/evm/src/fork_selection.fe b/ingots/evm/src/fork_selection.fe
+index 36d359638bfcea7400edb948474cc5b0bfce46b1..a02da69f887c7e3c6be2092a959ead05d4fe5866 100644
+--- a/ingots/evm/src/fork_selection.fe
++++ b/ingots/evm/src/fork_selection.fe
+@@ -109,6 +109,8 @@ pub fn is_bogota(_ name: MemSpan) -> bool {
+
+ /// Select a compiled rule set. Signed EIP numbers edit the Bogota defaults.
+ pub fn parse(_ name: MemSpan) -> Result<MemBuffer, Fork> {
++    if name == "cancun" || name == "Cancun" { return Result::Ok(Fork::Cancun) }
++    if name == "prague" || name == "Prague" { return Result::Ok(Fork::Prague) }
+     if name == "osaka" || name == "Osaka" { return Result::Ok(Fork::Osaka) }
+     if name == "amsterdam" || name == "Amsterdam" { return Result::Ok(Fork::Amsterdam) }
+     if name == "hegota-devnet-0" { return Result::Ok(Fork::HegotaDevnet0) }
+@@ -123,7 +125,7 @@ pub fn parse(_ name: MemSpan) -> Result<MemBuffer, Fork> {
+             || name.starts_with("Amsterdam+") || name.starts_with("Amsterdam-") {
+             return Result::Err(format!("proposal edits require bogota; built: ", built_names(defaults)))
+         }
+-        return Result::Err(format!("unknown fork ", name, "; built: osaka, amsterdam, ", built_names(defaults)))
++        return Result::Err(format!("unknown fork ", name, "; built: cancun, prague, osaka, amsterdam, ", built_names(defaults)))
+     }
+
+     var set = defaults
+diff --git a/ingots/evm/src/historical_tests.fe b/ingots/evm/src/historical_tests.fe
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a5d24669efcef8c3f847ff92e953802d6e96521
+--- /dev/null
++++ b/ingots/evm/src/historical_tests.fe
+@@ -0,0 +1,211 @@
++use core::{MemVec, Option, Result}
++use ingot::{Block, Config, Evm, Fork, InputData, TxEnv, TxRequest, WorldState, default_block_env, empty_bytes}
++use ingot::block::{BEACON_ROOTS, CONSOLIDATION_REQUESTS, HISTORY_STORAGE, WITHDRAWAL_REQUESTS}
++use ingot::processor::{TX_BLOB, TX_LEGACY, TX_SET_CODE}
++use ingot::state::designator
++use ingot::status::{
++    ERR_INVALID_OPCODE, ERR_PRECOMPILE, INVALID_BLOB_COUNT, INVALID_BLOB_GAS, INVALID_GAS_LIMIT_CAP,
++    INVALID_INTRINSIC_GAS, INVALID_NO_AUTHORIZATIONS, INVALID_SENDER_CODE, INVALID_TX_TYPE, OK, VALID,
++}
++
++const SENDER: u256 = 0x1000
++const TARGET: u256 = 0x2000
++
++fn world() -> WorldState {
++    var world = WorldState::empty()
++    core::assert(world.set_balance(SENDER, 1_000_000_000))
++    world
++}
++
++fn block() -> ingot::BlockEnv {
++    var block = default_block_env()
++    block.chainid = 1
++    block.gaslimit = 30_000_000
++    block.number = 300
++    block
++}
++
++fn call(to: u256) -> TxEnv {
++    TxEnv {
++        kind: TX_LEGACY, sender: SENDER, to, creates: false, chain_id: Option::Some(1), nonce: 0,
++        gas_limit: 100_000, gas_price: 1, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value: 0,
++    }
++}
++
++fn data<const N: usize>(_ bytes: [u8; N]) -> InputData {
++    InputData::copy_from(bytes, offset: 0, len: N)
++}
++
++#[test]
++fn historical_clz_activates_at_osaka_on_the_same_world() {
++    var state = world()
++    let code: [u8; 10] = [0x60, 1, 0x1e, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3, 0]
++    core::assert(state.set_code(address: TARGET, code) == OK)
++    var evm = Evm::new(state, Config::cancun())
++    var tracer = ()
++    for fork in [Fork::Cancun, Fork::Prague, Fork::Osaka] {
++        evm.set_config(Config::of(fork))
++        let r = evm.simulate(TxRequest::new(call(to: TARGET), data: empty_bytes()), block(), mut tracer)
++        core::assert(r.invalid == VALID)
++        if fork.since(Fork::Osaka) {
++            core::assert(r.status == OK && r.output.len() == 32 && r.output[31] == 255)
++        } else {
++            core::assert(r.status == ERR_INVALID_OPCODE && r.gas_used == 100_000)
++        }
++    }
++}
++
++#[test]
++fn historical_calldata_floor_affects_both_inclusion_and_the_receipt() {
++    for fork in [Fork::Cancun, Fork::Prague, Fork::Osaka] {
++        var evm = Evm::new(world(), Config::of(fork))
++        var env = call(to: TARGET)
++        var tracer = ()
++        // One zero and one nonzero byte cost 20 intrinsic gas and 50 at the floor.
++        env.gas_limit = 21_020
++        let low = evm.simulate(TxRequest::new(env, data: data([0, 1])), block(), mut tracer)
++        let floor = fork.since(Fork::Prague)
++        core::assert(low.invalid == if floor { INVALID_INTRINSIC_GAS } else { VALID })
++        env.gas_limit = 21_050
++        let r = evm.transact(TxRequest::new(env, data: data([0, 1])), block(), mut tracer)
++        core::assert(r.invalid == VALID && r.status == OK)
++        let cost: u64 = if floor { 21_050 } else { 21_020 }
++        core::assert(r.gas_used == cost && evm.world().balance(SENDER) == 1_000_000_000 - cost as u256)
++    }
++}
++
++#[test]
++fn historical_transaction_and_blob_limits() {
++    for fork in [Fork::Cancun, Fork::Prague, Fork::Osaka] {
++        var evm = Evm::new(world(), Config::of(fork))
++        var env = call(to: TARGET)
++        env.gas_limit = 16_777_217
++        let cap = evm.validate(TxRequest::new(env, data: empty_bytes()), block()).unwrap()
++        core::assert(cap == if fork.since(Fork::Osaka) { INVALID_GAS_LIMIT_CAP } else { VALID })
++        env = call(to: TARGET)
++        env.kind = TX_BLOB
++        var request = TxRequest::new(env, data: empty_bytes())
++        for i in 0..7 { core::assert(request.add_blob_hash((1 << 248) + i as u256)) }
++        let invalid = evm.validate(request, block()).unwrap()
++        // Cancun allows only six per block. Prague allows nine. Osaka limits a transaction to six.
++        core::assert(invalid == match fork {
++            Fork::Cancun => INVALID_BLOB_GAS,
++            Fork::Prague => VALID,
++            _ => INVALID_BLOB_COUNT,
++        })
++    }
++}
++
++#[test]
++fn historical_delegation_needs_prague() {
++    var state = world()
++    core::assert(state.set_code(address: TARGET, code: designator(0x3000)) == OK)
++    core::assert(state.set_code(address: 0x3000, code: [0x60 as u8, 42, 0x5f, 0x55]) == OK)
++    var evm = Evm::new(state, Config::cancun())
++    var tracer = ()
++    for fork in [Fork::Cancun, Fork::Prague] {
++        evm.set_config(Config::of(fork))
++        var env = call(to: TARGET)
++        env.kind = TX_SET_CODE
++        let invalid = evm.validate(TxRequest::new(env, data: empty_bytes()), block()).unwrap()
++        core::assert(invalid == if fork.since(Fork::Prague) { INVALID_NO_AUTHORIZATIONS } else { INVALID_TX_TYPE })
++        env = call(to: TARGET)
++        env.nonce = evm.world().nonce(SENDER)
++        let r = evm.transact(TxRequest::new(env, data: empty_bytes()), block(), mut tracer)
++        core::assert(r.invalid == VALID)
++        if fork.since(Fork::Prague) {
++            core::assert(r.status == OK && evm.world().storage_load(TARGET, 0) == 42)
++        } else {
++            core::assert(r.status == ERR_INVALID_OPCODE && evm.world().storage_load(TARGET, 0) == 0)
++        }
++    }
++    core::assert(evm.world_mut().set_code(address: SENDER, code: designator(0x3000)) == OK)
++    var env = call(to: 0x4000)
++    env.nonce = 2
++    let request = TxRequest::new(env, data: empty_bytes())
++    core::assert(evm.validate(request, block()).unwrap() == VALID)
++    evm.set_config(Config::cancun())
++    core::assert(evm.validate(request, block()).unwrap() == INVALID_SENDER_CODE)
++}
++
++#[test]
++fn historical_precompiles_and_warm_addresses_change_together() {
++    // BALANCE of 0x0b and 0x100. Each cold address costs 2,500 more than a warm one.
++    var state = world()
++    let code: [u8; 9] = [0x60, 0x0b, 0x31, 0x50, 0x61, 1, 0, 0x31, 0]
++    core::assert(state.set_code(address: TARGET, code) == OK)
++    var evm = Evm::new(state, Config::cancun())
++    var tracer = ()
++    for fork in [Fork::Cancun, Fork::Prague, Fork::Osaka] {
++        evm.set_config(Config::of(fork))
++        let r = evm.simulate(TxRequest::new(call(to: TARGET), data: empty_bytes()), block(), mut tracer)
++        let expected: u64 = match fork { Fork::Cancun => 26_208, Fork::Prague => 23_708, _ => 21_208 }
++        core::assert(r.status == OK && r.gas_used == expected)
++        let bls = evm.simulate(TxRequest::new(call(to: 0x0b), data: empty_bytes()), block(), mut tracer)
++        core::assert(bls.status == if fork.since(Fork::Prague) { ERR_PRECOMPILE } else { OK })
++        let p256 = evm.simulate(TxRequest::new(call(to: 0x100), data: empty_bytes()), block(), mut tracer)
++        core::assert(p256.gas_used == if fork.since(Fork::Osaka) { 27_900 } else { 21_000 })
++    }
++}
++
++#[test]
++fn historical_modexp_cost_and_length_limit() {
++    var evm = Evm::new(world(), Config::cancun())
++    var tracer = ()
++    for fork in [Fork::Cancun, Fork::Prague, Fork::Osaka] {
++        evm.set_config(Config::of(fork))
++        let env = call(to: 5)
++        let r = evm.simulate(TxRequest::new(env, data: empty_bytes()), block(), mut tracer)
++        core::assert(r.status == OK && r.gas_used == if fork.since(Fork::Osaka) { 21_500 } else { 21_200 })
++        // Base length 1,025 and empty modulus. EIP-2565 charges floor(129^2/3).
++        var bytes: [u8; 96] = [0; 96]
++        bytes[30] = 4
++        bytes[31] = 1
++        let long = evm.simulate(TxRequest::new(env, data: data(bytes)), block(), mut tracer)
++        if fork.since(Fork::Osaka) {
++            core::assert(long.status == ERR_PRECOMPILE && long.gas_used == env.gas_limit)
++        } else {
++            core::assert(long.status == OK && long.gas_used == 21_408 + 5_547)
++        }
++    }
++}
++
++#[test]
++fn historical_system_contracts_and_requests_start_at_their_fork() {
++    for fork in [Fork::Cancun, Fork::Prague] {
++        var state = world()
++        let store: [u8; 4] = [0x5f, 0x35, 0x5f, 0x55]
++        core::assert(state.set_code(address: BEACON_ROOTS, code: store) == OK)
++        core::assert(state.set_code(address: HISTORY_STORAGE, code: store) == OK)
++        let reply: [u8; 8] = [0x60, 0xab, 0x5f, 0x53, 0x60, 1, 0x5f, 0xf3]
++        core::assert(state.set_code(address: WITHDRAWAL_REQUESTS, code: reply) == OK)
++        core::assert(state.set_code(address: CONSOLIDATION_REQUESTS, code: [0x00 as u8]) == OK)
++        let b = Block::begin(Evm::new(state, Config::of(fork)), block(), parent_hash: 11, parent_beacon_block_root: 22)
++        core::assert(b.world().storage_load(BEACON_ROOTS, 0) == 22)
++        let prague = fork.since(Fork::Prague)
++        core::assert(b.world().storage_load(HISTORY_STORAGE, 0) == if prague { 11 } else { 0 })
++        let (_, finished) = b.finish(MemVec::new())
++        let Result::Ok(out) = finished else { return core::assert(false) }
++        core::assert(out.requests.len() == if prague { 1 } else { 0 })
++    }
++}
++
++#[test]
++fn historical_nested_call_sees_the_active_precompiles() {
++    // CALL with empty input to 0x0b, then return the success flag. The
++    // unused account succeeds. The Prague BLS precompile rejects empty input.
++    let code: [u8; 16] = [
++        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x0b, 0x5a, 0xf1,
++        0x5f, 0x52, 0x60, 32, 0x5f, 0xf3, 0x00,
++    ]
++    var state = world()
++    core::assert(state.set_code(address: TARGET, code) == OK)
++    var evm = Evm::new(state, Config::cancun())
++    var tracer = ()
++    for fork in [Fork::Cancun, Fork::Prague, Fork::Osaka, Fork::Cancun] {
++        evm.set_config(Config::of(fork))
++        let r = evm.simulate(TxRequest::new(call(to: TARGET), data: empty_bytes()), block(), mut tracer)
++        core::assert(r.status == OK && r.output.len() == 32)
++        core::assert(r.output[31] == if fork.since(Fork::Prague) { 0 } else { 1 })
++    }
++}
+diff --git a/ingots/evm/src/lib.fe b/ingots/evm/src/lib.fe
+index f15c6e63f7abe6f095f52dd213764b2d9f122ea2..baad4a313a7cf3a9a80dbc540ab645bf4923420e 100644
+--- a/ingots/evm/src/lib.fe
++++ b/ingots/evm/src/lib.fe
+@@ -2,7 +2,7 @@ use std::env::Args
+ use std::io::{Stdin, Stdout}
+ pub use status::{ERR_REVERT, OK}
+ pub use hex::{self, parse_hex_program}
+-pub use fork::{Amsterdam, BogotaEip8298, BogotaProvisional, Fork, HegotaDevnet0, Osaka, Rules}
++pub use fork::{Amsterdam, BogotaEip8298, BogotaProvisional, Cancun, Fork, HegotaDevnet0, Osaka, Prague, Rules}
+ pub use fork_selection::{self}
+ pub use fork::{
+     ClaimSet, Eip4758At3dd83967, Eip7851At3e077bf4, Eip7906At25ac2920, Eip8141At4ac9c0fd,
+diff --git a/ingots/evm/src/processor.fe b/ingots/evm/src/processor.fe
+index 2f48a6d422c07b726ac4801f871229df5e7798f0..9039526c30cf50f91051e969965cdb21cf8984a5 100644
+--- a/ingots/evm/src/processor.fe
++++ b/ingots/evm/src/processor.fe
+@@ -14,7 +14,7 @@ use ingot::trace::{CallEnd, CallStart, Tracer}
+ use ingot::types::{BlockEnv, CallEnv, Config, ExecutionResult, InputData, Program, empty_bytes}
+ use ingot::vm::{Vm, begin_create, run_precompile, spend, status_result, transfer}
+ use curves::secp256k1::N as SECP256K1_N
+-use fevm_precompiles::{is_precompile, recover_signer}
++use fevm_precompiles::recover_signer
+ use swisstable::SwissTable
+ use ingot::status::{
+     ERR_ADDRESS_COLLISION,
+@@ -269,7 +269,8 @@ pub fn intrinsic_gas<F: Rules>(_ request: TxRequest) -> IntrinsicGas {
+     var gas: u128 = 21000 + 4 * tokens
+     if env.creates { gas += 32000 + 2 * words(data.len()) }
+     let authorizations = AUTHORIZATION_GAS * count
+-    IntrinsicGas { regular: gas + 2400 * accounts + 1900 * keys + authorizations, floor: 21000 + 10 * tokens }
++    let floor = if F::CALLDATA_FLOOR { 21000 + 10 * tokens } else { 0 }
++    IntrinsicGas { regular: gas + 2400 * accounts + 1900 * keys + authorizations, floor }
+ }
+
+ fn fee_market(_ env: TxEnv) -> bool { env.kind >= TX_FEE_MARKET }
+@@ -347,6 +348,7 @@ pub(ingot) fn checked<F: Rules, S: StateSource>(_ tx: mut Transaction<S>, _ requ
+     // EIP-3607, except that an EIP-7702 delegated account may send.
+     let invalid = if config.check_nonce && account.nonce != env.nonce { INVALID_NONCE }
+         else if !affordable { INVALID_BALANCE }
++        else if config.check_sender_code && account.has_code && !F::SET_CODE { INVALID_SENDER_CODE }
+         else if config.check_sender_code && account.has_code {
+             status = tx.load_code(sender)
+             if status == OK && tx.delegate(sender).is_none() { INVALID_SENDER_CODE } else { VALID }
+@@ -363,13 +365,13 @@ fn wrong_chain(_ env: TxEnv, _ block: BlockEnv, _ config: Config) -> bool {
+     }
+ }
+
+-// A blob transaction's blobs: at least one, at most six (EIP-7594), each
++// A blob transaction's blobs: at least one, at most six from Osaka (EIP-7594), each
+ // hash of version 1.
+ #[inline(always)]
+-fn blobs_invalid(_ request: TxRequest) -> i32 {
++fn blobs_invalid<F: Rules>(_ request: TxRequest) -> i32 {
+     if request.env.kind != TX_BLOB { return VALID }
+     if request.blob_count() == 0 { return INVALID_NO_BLOBS }
+-    if request.blob_count() > MAX_BLOBS_PER_TX { return INVALID_BLOB_COUNT }
++    if F::BLOB_TX_LIMIT && request.blob_count() > MAX_BLOBS_PER_TX { return INVALID_BLOB_COUNT }
+     for hash in request.blob_hashes {
+         if hash >> 248 != 0x01 { return INVALID_BLOB_VERSION }
+     }
+@@ -393,7 +395,7 @@ fn envelope_invalid(_ request: TxRequest) -> i32 {
+ fn verdict<F: Rules>(_ request: TxRequest, _ block: BlockEnv, _ config: Config, _ available: Capacity,
+                      _ intrinsic: IntrinsicGas) -> i32 {
+     let env = request.env
+-    if env.kind > TX_SET_CODE { return INVALID_TX_TYPE }
++    if env.kind > TX_SET_CODE || (env.kind == TX_SET_CODE && !F::SET_CODE) { return INVALID_TX_TYPE }
+     // Only the blob envelope has versioned hashes, and only the set-code
+     // envelope authorizations.
+     if env.kind != TX_BLOB && request.blob_count() != 0 { return INVALID_TX_TYPE }
+@@ -413,7 +415,7 @@ fn verdict<F: Rules>(_ request: TxRequest, _ block: BlockEnv, _ config: Config,
+     if !F::FIELDS_FIRST && at_nonce_limit { return INVALID_NONCE_LIMIT }
+     if fee_market(env) && env.gas_price < env.max_priority_fee_per_gas { return INVALID_PRIORITY_FEE }
+     if F::FIELDS_FIRST {
+-        let blobs = blobs_invalid(request)
++        let blobs = blobs_invalid<F>(request)
+         if blobs != VALID { return blobs }
+         let envelope = envelope_invalid(request)
+         if envelope != VALID { return envelope }
+@@ -428,7 +430,7 @@ fn verdict<F: Rules>(_ request: TxRequest, _ block: BlockEnv, _ config: Config,
+     if !F::FIELDS_FIRST && wrong_chain(env, block, config) { return INVALID_CHAIN_ID }
+     if config.check_base_fee && env.gas_price < block.basefee { return INVALID_FEE_CAP }
+     if !F::FIELDS_FIRST {
+-        let blobs = blobs_invalid(request)
++        let blobs = blobs_invalid<F>(request)
+         if blobs != VALID { return blobs }
+     }
+     if env.kind == TX_BLOB && env.max_fee_per_blob_gas < block.blobbasefee { return INVALID_BLOB_FEE_CAP }
+@@ -646,7 +648,7 @@ fn execute_message<F: Rules, S: StateSource, T: Tracer>(_ tx: mut Transaction<S>
+         return status_result(loaded)
+     }
+     // A delegated account runs its delegate's code, never a precompile (EIP-7702).
+-    if is_precompile(target) && tx.execution_delegate<F>(target).is_none() {
++    if F::FORK.is_precompile(target) && tx.execution_delegate<F>(target).is_none() {
+         var result = run_precompile<F>(address: target, input: request.data(), gas: call.gas_limit, mut tx)
+         if result.status == OK { tx.commit(checkpoint) } else { tx.revert(checkpoint) }
+         without_code<F>(state_gas, mut result)
+@@ -662,7 +664,7 @@ fn execute_message<F: Rules, S: StateSource, T: Tracer>(_ tx: mut Transaction<S>
+             return status_result(warmed)
+         }
+         // A precompile or protocol verifier delegate runs nothing.
+-        runs_code = !is_precompile(address)
++        runs_code = !F::FORK.is_precompile(address)
+             && !(F::FRAME_TX && is_protocol_verifier(address))
+             && tx.has_code(address)
+     }
+diff --git a/ingots/evm/src/session.fe b/ingots/evm/src/session.fe
+index 3feeba82d257b451313d1321d72d48f81ae5d487..b47b38ac847af083a9e6ea3423f6f41b367ad3bf 100644
+--- a/ingots/evm/src/session.fe
++++ b/ingots/evm/src/session.fe
+@@ -435,7 +435,7 @@ fn new_session() -> Session {
+ }
+
+ // The fork byte of CONFIGURE: 0 is Osaka, 1 Amsterdam, 2 `HegotaDevnet0`, 3 `BogotaEip8298` and 4
+-// `BogotaProvisional`, and no other byte is a fork.
++// `BogotaProvisional`, with 5 and 6 selecting Cancun and Prague.
+ #[test]
+ fn configure_selects_each_fork_by_its_byte() {
+     var session = new_session()
+@@ -469,10 +469,15 @@ fn configure_selects_each_fork_by_its_byte() {
+         Fork::Osaka => true,
+         _ => false,
+     })
+-    // The byte after the last pin is refused and leaves the fork as it was.
++    for code in [5 as u8, 6] {
++        var historical = configure_request(code)
++        core::assert(session.handle(mut historical).bytes[0] == DONE)
++        core::assert(session.evm.config().fork.wire_byte() == code)
++    }
++    // The byte after the last selector is refused and leaves the fork as it was.
+     var again = configure_request(2)
+     core::assert(session.handle(mut again).bytes[0] == DONE)
+-    var next = configure_request(5)
++    var next = configure_request(7)
+     core::assert(session.handle(mut next).bytes[0] == BAD_REQUEST)
+     core::assert(match session.evm.config().fork {
+         Fork::HegotaDevnet0 => true,
+diff --git a/ingots/evm/src/state.fe b/ingots/evm/src/state.fe
+index 5fd2077bfc529c87d20a57248c59689c8c5f39c9..30f33619407efbca9a9db3f42e75b838ad01068d 100644
+--- a/ingots/evm/src/state.fe
++++ b/ingots/evm/src/state.fe
+@@ -126,6 +126,7 @@ pub fn indicator(_ code: MemSpan) -> Option<u256> {
+ /// EIP-7851 an indicator of either marker, before it only `0xef0100 || delegate`. The sender check,
+ /// EIP-7702 authorizations and ECRECOVER use `delegation`, which recognizes `0xef0100 || delegate`.
+ pub fn execution_delegate<F: Rules>(_ code: MemSpan) -> Option<u256> {
++    if !F::SET_CODE { return Option::None }
+     if F::SETSELFDELEGATE {
+         match indicator(code) {
+             Option::Some(word) => Option::Some(address_word(word)),
+diff --git a/ingots/evm/src/transaction.fe b/ingots/evm/src/transaction.fe
+index d72ab2e96f0900d732afe6f11cc285c94c3f4602..6f3e6734377740d6098aaf4231235972ffc96add 100644
+--- a/ingots/evm/src/transaction.fe
++++ b/ingots/evm/src/transaction.fe
+@@ -15,7 +15,6 @@ use ingot::state::{
+ use ingot::types::{Config, Program}
+ use ingot::gas::{NEW_ACCOUNT, STORAGE_SET, StorageCharge, storage_charge}
+ use ingot::vm::Buffers
+-use fevm_precompiles::is_precompile
+ use swisstable::{Lookup, SwissTable}
+
+ // The caller of system calls (EIP-4788). From EIP-7708 an ether transfer's
+@@ -269,7 +268,7 @@ impl<S: StateSource> Transaction<S> {
+     // with the warm set, a precompile, or the sender, destination or
+     // coinbase.
+     fn always_warm(self, _ address: u256) -> bool {
+-        self.warm_set && (is_precompile(address) || address == self.endpoints[0] || address == self.endpoints[1]
++        self.warm_set && (self.config.fork.is_precompile(address) || address == self.endpoints[0] || address == self.endpoints[1]
+             || address == self.endpoints[2])
+     }
+
+diff --git a/ingots/evm/src/types.fe b/ingots/evm/src/types.fe
+index 527f88e7b9a3e154902e661528b6724ab08b6f1b..dd83a2bed66d8d34593b198882ca1f40dacda50f 100644
+--- a/ingots/evm/src/types.fe
++++ b/ingots/evm/src/types.fe
+@@ -212,6 +212,21 @@ pub struct Config {
+ impl Copy for Config {}
+
+ impl Config {
++    pub fn cancun() -> Self {
++        var config = Self::prague()
++        config.fork = Fork::Cancun
++        config.blob_schedule = BlobSchedule { target: 3, max: 6, update_fraction: 3_338_477 }
++        config
++    }
++
++    pub fn prague() -> Self {
++        var config = Self::osaka()
++        config.fork = Fork::Prague
++        // Before EIP-7825 only the remaining block gas limits the transaction.
++        config.tx_gas_limit_cap = 0xffffffffffffffff
++        config
++    }
++
+     pub fn osaka() -> Self {
+         Config {
+             fork: Fork::Osaka,
+@@ -262,6 +277,8 @@ impl Config {
+     /// Mainnet's settings for `fork`.
+     pub fn of(_ fork: Fork) -> Self {
+         match fork {
++            Fork::Cancun => Self::cancun(),
++            Fork::Prague => Self::prague(),
+             Fork::Osaka => Self::osaka(),
+             Fork::Amsterdam => Self::amsterdam(),
+             Fork::HegotaDevnet0 => Self::hegota_devnet_0(),
+diff --git a/ingots/evm/src/vm.fe b/ingots/evm/src/vm.fe
+index b76bde52ab7f9da9e6d2904fe722ccb4eddee8c3..0b8cd9053da112b7c4c06bedc89e94094ee82878 100644
+--- a/ingots/evm/src/vm.fe
++++ b/ingots/evm/src/vm.fe
+@@ -6,7 +6,7 @@ use ingot::state::{ECDSA_DISABLED_BIT, StorageKey, address_word, indicator}
+ use swisstable::SwissTable
+ use core::ops::{WrappingAdd, WrappingMul, WrappingSub}
+ use ingot::constants::STACK_LIMIT
+-use ingot::fork::{Amsterdam, BogotaEip8298, BogotaProvisional, Fork, HegotaDevnet0, Osaka, Rules, validate_proposals}
++use ingot::fork::{Amsterdam, BogotaEip8298, BogotaProvisional, Cancun, Fork, HegotaDevnet0, Osaka, Prague, Rules, validate_proposals}
+ use ingot::frame::{
+     APPROVE_EXECUTION, APPROVE_NONE, APPROVE_PAYMENT, APPROVE_SCOPE_MASK, FRAME_MODE_ASSERT,
+     is_impure_opcode, is_system_contract, load_word_padded,
+@@ -1402,6 +1402,8 @@ impl Vm {
+                           _ call: CallEnv, _ block: BlockEnv, _ state: mut Transaction<S>, _ tracer: mut T) {
+         self.reset(gas: call.gas_limit, state_gas: StateGas::new(0))
+         match state.config().fork {
++            Fork::Cancun => self.run_root<Cancun>(program, calldata, call, block, mut state, mut tracer, creates: false),
++            Fork::Prague => self.run_root<Prague>(program, calldata, call, block, mut state, mut tracer, creates: false),
+             Fork::Osaka => self.run_root<Osaka>(program, calldata, call, block, mut state, mut tracer, creates: false),
+             Fork::Amsterdam => self.run_root<Amsterdam>(program, calldata, call, block, mut state, mut tracer, creates: false),
+             Fork::HegotaDevnet0 => self.run_root<HegotaDevnet0>(program, calldata, call, block, mut state, mut tracer, creates: false),
+diff --git a/ingots/evm/src/vm/frames.fe b/ingots/evm/src/vm/frames.fe
+index a014972cca6d105b008401a147f37a6b9521055c..17ae9cd3359e7a38d5d027f1cec3e28850ce768a 100644
+--- a/ingots/evm/src/vm/frames.fe
++++ b/ingots/evm/src/vm/frames.fe
+@@ -11,7 +11,7 @@ use ingot::address::{create_address, create2_address}
+ use ingot::transaction::{Checkpoint, Transaction}
+ use ingot::trace::{CallEnd, CallStart, Tracer}
+ use ingot::types::{BlockEnv, InputData, CallEnv, ExecutionResult, Program, empty_bytes}
+-use fevm_precompiles::{FAILURE, SUCCESS, is_precompile, word_at}
++use fevm_precompiles::{FAILURE, SUCCESS, word_at}
+ use ingot::status::{
+     ERR_CODE_ADOPTION,
+     ERR_CODE_PREFIX,
+@@ -155,6 +155,7 @@ pub fn begin_create<F: Rules, S: StateSource>(_ state: mut Transaction<S>, sende
+ /// transient storage.
+ pub fn run_precompile<F: Rules, S: StateSource>(address: u256, input: InputData, gas: u64, _ state: mut Transaction<S>) -> ExecutionResult {
+     let outcome = if address == 4 { fevm_precompiles::identity(input.bytes(), gas) }
++        else if address == 5 && !F::BOUNDED_MODEXP { fevm_precompiles::modexp_eip2565(input, gas) }
+         else { fevm_precompiles::run(address, input, gas) }
+     let status = if outcome.status == SUCCESS { OK }
+         else if outcome.status == FAILURE { ERR_PRECOMPILE }
+@@ -348,7 +349,7 @@ impl Vm {
+                 return Option::None
+             }
+             // A delegate that is a precompile or protocol verifier runs nothing.
+-            runs_code = !is_precompile(delegate)
++            runs_code = !F::FORK.is_precompile(delegate)
+                 && !(F::FRAME_TX && is_protocol_verifier(delegate))
+                 && state.has_code(delegate)
+         }
+@@ -401,7 +402,7 @@ impl Vm {
+             self.accept_child<F>(ChildResult { result, offset: out_offset, len: out_len, creates: false, address: code_address, refill })
+             return Option::None
+         }
+-        if delegate.is_none() && is_precompile(code_address) {
++        if delegate.is_none() && F::FORK.is_precompile(code_address) {
+             let result = run_precompile<F>(address: code_address, input: calldata, gas: child_gas, mut state)
+             tracer.leave(CallEnd { depth: depth + 1, status: result.status, gas: result.gas_remaining },
+                          output: result.output.span())
+diff --git a/ingots/evm/src/vm/handlers.fe b/ingots/evm/src/vm/handlers.fe
+index 0b91b134218e5cf9408fdaa7134005a0851c6f98..4f3f60eec1f2c736e9afddc56d2616ae195fd6b5 100644
+--- a/ingots/evm/src/vm/handlers.fe
++++ b/ingots/evm/src/vm/handlers.fe
+@@ -300,7 +300,7 @@ impl Vm {
+             0x17 => self.op_binary<0x17>(c, mut tracer),
+             0x18 => self.op_binary<0x18>(c, mut tracer),
+             0x19 => self.op_unary<0x19>(c, mut tracer),
+-            0x1e => self.op_unary<0x1e>(c, mut tracer),
++            0x1e => if F::CLZ { self.op_unary<0x1e>(c, mut tracer) } else { self.op_other(c, mut tracer) },
+             0x1a => self.op_byte(c, mut tracer),
+             0x1b => self.op_binary<0x1b>(c, mut tracer),
+             0x1c => self.op_binary<0x1c>(c, mut tracer),
+diff --git a/ingots/precompiles/src/lib.fe b/ingots/precompiles/src/lib.fe
+index 51bfb845cdf03a569383a705b323298c63c35759..35f20648bff321298a7411047dc45bbf75c1a2e9 100644
+--- a/ingots/precompiles/src/lib.fe
++++ b/ingots/precompiles/src/lib.fe
+@@ -2,6 +2,7 @@ use core::{MemBuffer, MemSpan, Option}
+ use core::num::swap_bytes
+ use curves::{p256, secp256k1}
+ use keccak::{ByteSource, Keccak256}
++pub use modexp::modexp_eip2565
+ pub use hashes::{ripemd160, sha256}
+ pub use leansphincs::{self, verify as verify_leansphincs}
+
+diff --git a/ingots/precompiles/src/modexp.fe b/ingots/precompiles/src/modexp.fe
+index 50fc68fc5856aad9017b9bd981a29922d6c82772..f6680825545ebf4ead16017a74d00ce13c496f55 100644
+--- a/ingots/precompiles/src/modexp.fe
++++ b/ingots/precompiles/src/modexp.fe
+@@ -3,7 +3,7 @@ use core::num::{leading_zeros, swap_bytes, to_be, trailing_zeros}
+ use core::ptr::{cast, offset_bytes}
+ use curves::montgomery::{adc, mac, sbb}
+ use keccak::ByteSource
+-use ingot::{FAILURE, Output, SUCCESS, host_allocation}
++use ingot::{FAILURE, Output, SUCCESS, failure, host_allocation}
+ use ingot::bignum::{Modulus, Montgomery, limb}
+
+ // Input bytes beyond the calldata read as zero (EIP-198 right padding).
+@@ -97,6 +97,35 @@ fn window_width(_ bits: usize) -> usize {
+     best
+ }
+
++/// EIP-2565 before Osaka. Price the full declared lengths before narrowing
++/// them, even when calldata is shorter than the header declares.
++pub fn modexp_eip2565<T: ByteSource>(_ input: T, gas: u64) -> Output {
++    let base = input_word(input, offset: 0, len: 32)
++    let exponent = input_word(input, offset: 32, len: 32)
++    let modulus = input_word(input, offset: 64, len: 32)
++    let longest = if base > modulus { base } else { modulus }
++    if gas < 200 { return failure(gas) }
++    // No output or work, even for a 256-bit exponent length.
++    if longest == 0 { return Output { status: SUCCESS, gas_used: 200, output: MemBuffer::empty() } }
++    // Either bound alone would cost more than u64::MAX gas at the
++    // minimum nonzero price of the other factor.
++    if longest >= 1 << 36 || exponent >= 1 << 63 { return failure(gas) }
++    let words = (longest + 7) / 8
++    let base_len: usize = base.downcast_unchecked()
++    let head_len: usize = if exponent < 32 { exponent.downcast_unchecked() } else { 32 }
++    let bits = bit_length(input_word(input, offset: 96 + base_len, len: head_len))
++    var count: u256 = if bits == 0 { 0 } else { (bits - 1) as u256 }
++    if exponent > 32 { count += 8 * (exponent - 32) }
++    if count == 0 { count = 1 }
++    let price = words * words * count / 3
++    if price > gas as u256 { return failure(gas) }
++    let used: u64 = if price < 200 { 200 } else { price.downcast_unchecked() }
++    if modulus == 0 { return Output { status: SUCCESS, gas_used: used, output: MemBuffer::empty() } }
++    // Exponent indexes are native bit offsets, not byte offsets.
++    if exponent >= 1 << 61 { return host_allocation(used) }
++    evaluate(input, base_len, exponent.downcast_unchecked(), modulus.downcast_unchecked(), used)
++}
++
+ /// MODEXP (EIP-198, with EIP-7883 gas and EIP-7823 bounds): `base ** exponent
+ /// % modulus`, as exactly modulus-length big-endian bytes. A length above
+ /// 1,024 bytes is an exceptional failure.
+@@ -112,6 +141,10 @@ pub fn run<T: ByteSource>(_ input: T, gas: u64) -> Output {
+     let modulus_len: usize = modulus_word.downcast_unchecked()
+     let gas_used = gas_cost(input, base: base_len, exponent: exponent_len, modulus: modulus_len)
+     if gas_used > gas { return Output { status: FAILURE, gas_used: gas, output: MemBuffer::empty() } }
++    evaluate(input, base_len, exponent_len, modulus_len, gas_used)
++}
++
++fn evaluate<T: ByteSource>(_ input: T, _ base_len: usize, _ exponent_len: usize, _ modulus_len: usize, _ gas_used: u64) -> Output {
+     if modulus_len == 0 { return Output { status: SUCCESS, gas_used, output: MemBuffer::empty() } }
+     let Option::Some(output) = MemBuffer::try_new(modulus_len) else { return host_allocation(gas_used) }
+     let Option::Some(result) = power(input, base_len, exponent_len, modulus_len) else {
+diff --git a/ingots/precompiles/src/modexp_tests.fe b/ingots/precompiles/src/modexp_tests.fe
+index aaf6d6a11b2473d7c870cfbd45d4f148deb54a4e..70efa10478a378c2e863fca806be8421a2ad4715 100644
+--- a/ingots/precompiles/src/modexp_tests.fe
++++ b/ingots/precompiles/src/modexp_tests.fe
+@@ -293,3 +293,31 @@ fn modexp_reduction_quotient_corrections() {
+     core::assert(equals(run(address: 5, input: input([0x18, 0x1c, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf1, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x51, 0x8f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], [0x01], [0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]), gas: 100000000).output, [0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xcf, 0xcc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x38, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]))
+     core::assert(equals(run(address: 5, input: input([0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03], [0x01], [0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]), gas: 100000000).output, [0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02]))
+ }
++
++#[test]
++fn historical_modexp_preserves_padding_and_charges_before_execution() {
++    // A 1,025-byte modulus with leading zeros. 3^2 mod 5 = 4.
++    var modulus: [u8; 1025] = [0; 1025]
++    modulus[1024] = 5
++    let bytes = input([3 as u8], [2 as u8], modulus)
++    let value = ingot::modexp_eip2565(bytes, gas: 5_547)
++    core::assert(value.status == SUCCESS && value.gas_used == 5_547)
++    modulus[1024] = 4
++    core::assert(equals(value.output, modulus))
++    core::assert(ingot::modexp_eip2565(bytes, gas: 5_546).status == FAILURE)
++    core::assert(run(address: 5, input: bytes, gas: 100_000).status == FAILURE)
++
++    // A 33-byte exponent with its top bit set takes 255 + 8 iterations.
++    var exponent: [u8; 33] = [0; 33]
++    exponent[0] = 0x80
++    let long = input([0 as u8], exponent, [0 as u8; 32])
++    let result = ingot::modexp_eip2565(long, gas: 1_402)
++    core::assert(result.status == SUCCESS && result.gas_used == 1_402)
++    core::assert(ingot::modexp_eip2565(long, gas: 1_401).status == FAILURE)
++    for size in [(1 as u256) << 64, u256::max()] {
++        let huge = lengths_only(base: size, exponent: 0, modulus: 1)
++        core::assert(ingot::modexp_eip2565(huge, gas: u64::max()).status == FAILURE)
++        let huge_exp = lengths_only(base: 1, exponent: size, modulus: 1)
++        core::assert(ingot::modexp_eip2565(huge_exp, gas: u64::max()).status == FAILURE)
++    }
++}
+diff --git a/native/client/README.md b/native/client/README.md
+index 0f9a5c15f2de37f972a5e25005552a01177e9902..6a02cf871b849d2c51ea77f7cdd8d8eedf716426 100644
+--- a/native/client/README.md
++++ b/native/client/README.md
+@@ -22,7 +22,7 @@ let contract = receipt.created.expect("deployed");
+
+ `transact` keeps a transaction's changes and `call` keeps none, as eth_call
+ does. `snapshot` copies the world and `revert` returns to a copy.
+-`configure` sets the fork (Osaka or Amsterdam), the code size limits, the gas
++`configure` sets the fork (Cancun, Prague, Osaka or Amsterdam), the code size limits, the gas
+ cap and the checks a test may skip (chain ID, nonce, base fee, EIP-3607).
+ Receipts carry the status, validity, gas used and refunded, the gas added to
+ the block's totals, created address, output and logs, and the step and call
+@@ -49,7 +49,7 @@ Fields are big endian. `word` is 32 bytes, `address` 20, `u64` 8, `count` 4,
+
+ | command | request fields | response fields |
+ |---|---|---|
+-| 1 configure | fork byte (0 Osaka, 1 Amsterdam, 2 HegotaDevnet0, 3 BogotaEip8298, 4 BogotaProvisional), max_code_size u64, max_initcode_size u64, tx_gas_limit_cap u64, checks byte (bit 0 chain ID, 1 nonce, 2 base fee, 3 EIP-3607) | |
++| 1 configure | fork byte (0 Osaka, 1 Amsterdam, 2 HegotaDevnet0, 3 BogotaEip8298, 4 BogotaProvisional, 5 Cancun, 6 Prague), max_code_size u64, max_initcode_size u64, tx_gas_limit_cap u64, checks byte (bit 0 chain ID, 1 nonce, 2 base fee, 3 EIP-3607) | |
+ | 2 set block | coinbase address, number word, timestamp word, prevrandao word, gas_limit word, base_fee word, blob_base_fee word, chain_id word, slot_number word | |
+ | 3 set balance | address, value word | |
+ | 4 set nonce | address, value word | |
+diff --git a/native/client/src/lib.rs b/native/client/src/lib.rs
+index 1427b873eba4bbc0c2e8b539a2964c01b49f16ae..66fa63c47a01a29cabec1189d35c773c2e7cd9b5 100644
+--- a/native/client/src/lib.rs
++++ b/native/client/src/lib.rs
+@@ -58,6 +58,8 @@ pub enum Fork {
+     HegotaDevnet0 = 2,
+     BogotaEip8298 = 3,
+     BogotaProvisional = 4,
++    Cancun = 5,
++    Prague = 6,
+ }
+
+ /// Host settings: the fork, limits and checks. `Config::osaka()` and
+@@ -75,6 +77,21 @@ pub struct Config {
+ }
+
+ impl Config {
++    pub fn cancun() -> Self {
++        Config {
++            fork: Fork::Cancun,
++            ..Config::prague()
++        }
++    }
++
++    pub fn prague() -> Self {
++        Config {
++            fork: Fork::Prague,
++            tx_gas_limit_cap: u64::MAX,
++            ..Config::osaka()
++        }
++    }
++
+     pub fn osaka() -> Self {
+         Config {
+             fork: Fork::Osaka,
+diff --git a/native/client/tests/session.rs b/native/client/tests/session.rs
+index e706c82127d90195a880e52198151bdf473f2c06..a99620fd47d46ee7d6eed208e7ae1a429d7db860 100644
+--- a/native/client/tests/session.rs
++++ b/native/client/tests/session.rs
+@@ -248,3 +248,26 @@ fn traces_steps_and_calls() {
+     assert_eq!(trace.calls[1].data, word(1));
+     assert_eq!(trace.calls[1].steps as usize, trace.steps.len());
+ }
++
++#[test]
++fn historical_forks_switch_on_one_session() {
++    let mut session = session();
++    let target = Address::from(0x2000);
++    let transfer = tx(Some(target), 0, &[0, 1]);
++    for (config, expected) in [
++        (Config::cancun(), 21_020),
++        (Config::prague(), 21_050),
++        (Config::osaka(), 21_050),
++    ] {
++        session.configure(&config).unwrap();
++        assert_eq!(session.call(&transfer).unwrap().gas_used, expected);
++    }
++    // PUSH1 1, CLZ, STOP.
++    session.set_code(target, &[0x60, 1, 0x1e, 0]).unwrap();
++    assert!(session.call(&transfer).unwrap().succeeded());
++    session.configure(&Config::prague()).unwrap();
++    assert_eq!(
++        session.call(&transfer).unwrap().status,
++        Status::InvalidOpcode
++    );
++}
+diff --git a/native/conformance/driver/src/blocks.fe b/native/conformance/driver/src/blocks.fe
+index cbb1e0716db07c87f153ea031fceaec06a2a87fd..5d60cb29ae26ca9feb95eb8281dc63943dc61a14 100644
+--- a/native/conformance/driver/src/blocks.fe
++++ b/native/conformance/driver/src/blocks.fe
+@@ -37,6 +37,8 @@ fn header_error(_ error: HeaderError) -> String<27> {
+     match error {
+         HeaderError::Malformed => "malformed",
+         HeaderError::Allocation => "allocation",
++        HeaderError::MissingRequestsHash => "missing_requests_hash",
++        HeaderError::UnexpectedRequestsHash => "unexpected_requests_hash",
+         HeaderError::MissingAccessListHash => "missing_access_list_hash",
+         HeaderError::UnexpectedAccessListHash => "unexpected_access_list_hash",
+         HeaderError::MissingSlotNumber => "missing_slot_number",
+diff --git a/native/conformance/lazy/src/paths.fe b/native/conformance/lazy/src/paths.fe
+index 0e52daf6b1b30a3ec1fb557035b84f0629a6127e..60a7e872d37a058bc861e7968a24937d28712aa6 100644
+--- a/native/conformance/lazy/src/paths.fe
++++ b/native/conformance/lazy/src/paths.fe
+@@ -14,7 +14,7 @@ use fevm::status::{ERR_HOST_ALLOCATION, ERR_STATE_UNAVAILABLE}
+ use fevm_rlp::Decoder
+ use fevm_chain::{
+     HostFailure, Header, Import, Lack, NodeChanges, NodeError, NodePath, NodeSource, Nodes, Schedule, StateTrie,
+-    TrieFault, Validated, Verdict, checked_env, decode_block, mismatch, write_changes,
++    TrieFault, Validated, Verdict, checked_env, decode_block_on, mismatch, write_changes,
+ }
+ use fevm_chain::run_with_zero_nonce_accounts as run_block
+ use fevm_conformance::Reader
+@@ -438,7 +438,7 @@ fn account_difference(_ world: WorldState, _ accounts: MemVec<(u256, Option<Acco
+ fn validate_over<S: StateSource>(_ rlp: MemSpan, _ parent: Header, _ store: own Store, _ rest: own S,
+                                  schedule: Schedule, chain_id: u256, shared: bool)
+     -> (Verdict, Store, Option<Changed>) {
+-    let (header, withdrawals, withdrawals_trie, ommers) = match decode_block(rlp) {
++    let (header, withdrawals, withdrawals_trie, ommers) = match decode_block_on(rlp, schedule) {
+         Result::Ok(block) => block,
+         Result::Err(import) => return (rejected(import, fault: Option::None), store, Option::None),
+     }

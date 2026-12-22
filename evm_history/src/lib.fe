@@ -1,0 +1,62 @@
+use core::Option
+pub use fevm::{self, BlobSchedule, BlockEnv, Config, Evm, Fork, WorldState}
+pub use fevm_chain::{self, Header, Schedule}
+
+// Ethereum mainnet Unix seconds. Two blob schedule changes follow Osaka
+// without changing which instructions the interpreter executes.
+pub const CANCUN: u64 = 1_710_338_135
+pub const PRAGUE: u64 = 1_746_612_311
+pub const OSAKA: u64 = 1_764_798_551
+pub const BPO1: u64 = 1_765_290_071
+pub const BPO2: u64 = 1_767_747_671
+
+/// Select the rules at the start of each mainnet block. The last known
+/// schedule (Osaka BPO2) continues until this table is updated.
+pub fn mainnet_config(_ timestamp: u64) -> Option<Config> {
+    if timestamp < CANCUN {
+        return Option::None
+    }
+    if timestamp < PRAGUE {
+        return Option::Some(Config::cancun())
+    }
+    if timestamp < OSAKA {
+        return Option::Some(Config::prague())
+    }
+    var config = Config::osaka()
+    if timestamp >= BPO2 {
+        config.blob_schedule = BlobSchedule { target: 14, max: 21, update_fraction: 11_684_671 }
+    } else if timestamp >= BPO1 {
+        config.blob_schedule = BlobSchedule { target: 10, max: 15, update_fraction: 8_346_193 }
+    }
+    Option::Some(config)
+}
+
+/// Reject other networks and timestamps that cannot fit an execution header.
+pub fn for_block(_ block: BlockEnv) -> Option<Config> {
+    if block.chainid != 1 || block.timestamp > u64::max() as u256 {
+        return Option::None
+    }
+    mainnet_config(block.timestamp.downcast_unchecked())
+}
+
+/// Derive both the interpreter settings and the block environment, including
+/// BLOBBASEFEE, from a known mainnet header. This does not validate the header.
+pub fn for_header(_ header: Header) -> Option<(Config, BlockEnv)> {
+    let config = mainnet_config(header.timestamp)?
+    let block = header.block_env(chain_id: 1, config)?
+    Option::Some((config, block))
+}
+
+/// Initialize a chain at a known mainnet snapshot. The schedule is valid
+/// forward from its starting timestamp, including any later activations.
+pub fn schedule_from(_ timestamp: u64) -> Option<Schedule> {
+    var schedule = Schedule::new(mainnet_config(timestamp)?)
+    for activation in [PRAGUE, OSAKA, BPO1, BPO2] {
+        if activation > timestamp {
+            if !schedule.add(timestamp: activation, mainnet_config(activation)?) {
+                return Option::None
+            }
+        }
+    }
+    Option::Some(schedule)
+}

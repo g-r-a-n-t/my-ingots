@@ -3,7 +3,7 @@
 Reusable Fe ingots for native application development. This repository contains
 libraries and their tests; application source stays in the consuming projects.
 
-The API is experimental. This first version was checked with a local Fe 26.7
+The API is experimental. These ingots were checked with a local Fe 26.7
 native compiler (`fe-exp`, SHA-256
 `8202089726893ce3efd42a1da8f0e66d323788062f402d0588a6b5a4040590c9`).
 The older installed Fe 26.2 compiler lacks the `MemSpan` and `MemBuffer` APIs
@@ -14,18 +14,22 @@ path dependency.
 | --- | --- |
 | [`units`](units/) | Format a `u256` with a runtime decimal scale, exactly. |
 | [`playback`](playback/) | Advance a bounded timeline at a selectable rate. |
+| [`evm_history`](evm_history/) | Select mainnet rules and run native FeVM from Cancun through Osaka BPO2. |
 
-For example, in a consuming ingot's `fe.toml`:
+A consuming ingot can declare a path dependency in `fe.toml` as follows.
 
 ```toml
 [dependencies]
 units = { path = "../my-ingots/units" }
 ```
 
-Run the library checks with that native Fe compiler:
+Prepare the [pinned FeVM source](evm_history/README.md) before workspace
+checks. Scope formatting to the library directories to leave the upstream
+dependency unchanged.
 
 ```sh
-fe-exp fmt --check .
+python3 evm_history/prepare.py
+for ingot in units playback evm_history; do fe-exp fmt --check "$ingot"; done
 fe-exp check --backend native .
 fe-exp test --backend native .
 ```

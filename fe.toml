@@ -4,4 +4,5 @@ version = "0.1.0"
 members = [
   { path = "units", name = "units" },
   { path = "playback", name = "playback" },
+  { path = "evm_history", name = "evm_history" },
 ]

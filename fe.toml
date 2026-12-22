@@ -1,0 +1,7 @@
+[workspace]
+name = "my-ingots"
+version = "0.1.0"
+members = [
+  { path = "units", name = "units" },
+  { path = "playback", name = "playback" },
+]

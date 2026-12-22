@@ -1,0 +1,145 @@
+/// Position and playback state for a bounded timeline. Pass a monotonic
+/// millisecond clock to `toggle` and `tick`.
+pub struct Transport {
+    pub cursor: usize,
+    pub playing: bool,
+    pub speed: usize,
+    pub dragging: bool,
+    last: u64,
+}
+
+impl Transport {
+    pub fn new() -> Self {
+        Self { cursor: 0, playing: false, speed: 1, dragging: false, last: 0 }
+    }
+
+    pub fn pause(mut self) {
+        self.playing = false
+    }
+
+    pub fn toggle(mut self, _ count: usize, _ now: u64) {
+        if count < 2 {
+            self.cursor = 0
+            self.pause()
+            self.last = now
+            return
+        }
+        if self.cursor >= count - 1 {
+            self.cursor = 0
+        }
+        self.playing = !self.playing
+        self.last = now
+    }
+
+    pub fn step(mut self, _ forward: bool, _ count: usize) {
+        self.pause()
+        if count == 0 {
+            self.cursor = 0
+            return
+        }
+        if self.cursor >= count {
+            self.cursor = count - 1
+        }
+        if forward {
+            if self.cursor < count - 1 {
+                self.cursor += 1
+            }
+        } else if self.cursor > 0 {
+            self.cursor -= 1
+        }
+    }
+
+    pub fn seek(mut self, _ n: usize, _ count: usize) {
+        self.pause()
+        self.cursor = if count == 0 {
+            0
+        } else if n >= count { count - 1 } else { n }
+    }
+
+    /// Returns frames per 1,000 milliseconds for the selected speed.
+    pub fn rate(self) -> usize {
+        [10, 50, 250, 500, 1000][self.speed % 5]
+    }
+
+    /// Advance the cursor; return true if it changed.
+    pub fn tick(mut self, _ now: u64, _ count: usize) -> bool {
+        if count < 2 {
+            self.cursor = 0
+            self.pause()
+            self.last = now
+            return false
+        }
+        if self.cursor >= count - 1 {
+            self.cursor = count - 1
+            self.pause()
+            self.last = now
+            return false
+        }
+        if now < self.last {
+            self.last = now
+            return false
+        }
+        if !self.playing {
+            return false
+        }
+        let rate = self.rate() as u256
+        let elapsed = (now - self.last) as u256
+        let advance = elapsed * rate / 1000
+        if advance == 0 {
+            return false
+        }
+        let remaining = count - 1 - self.cursor
+        if advance >= remaining as u256 {
+            self.cursor = count - 1
+            self.pause()
+            self.last = now
+            return true
+        }
+        let step: usize = advance.downcast_unchecked()
+        self.cursor += step
+        let consumed: u64 = (advance * 1000 / rate).downcast_unchecked()
+        self.last += consumed
+        true
+    }
+}
+
+#[test]
+fn test_playback_accumulates_fractional_time() {
+    var transport = Transport::new()
+    transport.toggle(1000, 0)
+    for i in 1 .. 126 {
+        let _ = transport.tick((i * 16).downcast_unchecked(), 1000)
+    }
+    assert!(transport.cursor == 100)
+    assert!(transport.playing)
+}
+
+#[test]
+fn test_playback_bounds_and_shrinking_timeline() {
+    var transport = Transport::new()
+    transport.seek(999, 1000)
+    transport.toggle(1000, 2000)
+    assert!(transport.cursor == 0 && transport.playing)
+    assert!(transport.tick(~(0 as u64), 1000))
+    assert!(transport.cursor == 999 && !transport.playing)
+    transport.step(false, 1000)
+    assert!(transport.cursor == 998)
+    transport.step(false, 2)
+    assert!(transport.cursor == 0)
+    transport.seek(55, 1000)
+    assert!(!transport.tick(3000, 1))
+    assert!(transport.cursor == 0 && !transport.playing)
+    transport.seek(3, 5)
+    transport.toggle(0, 4000)
+    assert!(transport.cursor == 0 && !transport.playing)
+}
+
+#[test]
+fn test_playback_resynchronizes_on_clock_rollback() {
+    var transport = Transport::new()
+    transport.toggle(100, 1000)
+    assert!(!transport.tick(800, 100))
+    assert!(!transport.tick(819, 100))
+    assert!(transport.tick(820, 100))
+    assert!(transport.cursor == 1)
+}

@@ -1,0 +1,74 @@
+use core::{MemBuffer, MemSpan}
+use core::text
+
+/// Format a raw unsigned value with `decimals` fractional places. The result
+/// omits trailing fractional zeroes. Returns `None` when `decimals` exceeds 78.
+/// Parse decimal input with `core::text::parse_uint` before calling this function.
+pub fn format_units(_ value: u256, _ decimals: usize) -> Option<MemBuffer> {
+    if decimals > 78 {
+        return Option::None
+    }
+    let repr = text::decimal(value)
+    let digits: MemSpan = repr.span()
+    var start: usize = 0
+    while start + 1 < digits.len() && digits[start] == 48 {
+        start += 1
+    }
+    let n = digits.len() - start
+    var out = MemBuffer::empty()
+    if n <= decimals {
+        out.push(48)
+        if decimals > 0 {
+            out.push(46)
+        }
+        for _ in n .. decimals {
+            out.push(48)
+        }
+        for i in start .. digits.len() {
+            out.push(digits[i])
+        }
+    } else {
+        for i in start .. digits.len() {
+            if decimals > 0 && i == digits.len() - decimals {
+                out.push(46)
+            }
+            out.push(digits[i])
+        }
+    }
+    if decimals > 0 {
+        while out.len() > 0 && out[out.len() - 1] == 48 {
+            out.truncate(out.len() - 1)
+        }
+        if out.len() > 0 && out[out.len() - 1] == 46 {
+            out.truncate(out.len() - 1)
+        }
+    }
+    Option::Some(out)
+}
+
+#[test]
+fn test_decimal_units_normalizes_zeroes() {
+    assert!(format_units(0, 0).unwrap().span() == "0")
+    assert!(format_units(0, 18).unwrap().span() == "0")
+    assert!(format_units(123400, 5).unwrap().span() == "1.234")
+    assert!(
+        format_units(1, 18).unwrap().span() == "0.000000000000000001",
+    )
+}
+
+#[test]
+fn test_decimal_units_full_scale() {
+    let value = format_units(1, 78).unwrap()
+    assert!(value.len() == 80)
+    assert!(value.span().head(2) == "0.")
+    assert!(value[79] == 49)
+    assert!(format_units(1, 79).is_none())
+}
+
+#[test]
+fn test_u256_max_roundtrip() {
+    let maximum = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+    let value = text::parse_uint(maximum).unwrap()
+    assert!(value == ~(0 as u256))
+    assert!(format_units(value, 0).unwrap().span() == maximum)
+}

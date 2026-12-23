@@ -1,13 +1,12 @@
 # my-ingots
 
 Reusable Fe ingots for native application development. This repository contains
-libraries and their tests; application source stays in the consuming projects.
+libraries and their tests. Application source stays in the consuming projects.
 
-The API is experimental. These ingots were checked with a local Fe 26.7
-native compiler (`fe-exp`, SHA-256
-`8202089726893ce3efd42a1da8f0e66d323788062f402d0588a6b5a4040590c9`).
-The older installed Fe 26.2 compiler lacks the `MemSpan` and `MemBuffer` APIs
-used here. Each ingot has its own `fe.toml` and can be used through a relative
+The APIs are experimental. The workspace passes its native tests with
+[Fe 26.7.0 at `38e20cfba`](https://github.com/argotorg/fe/tree/38e20cfbafc74267a8f70cc9e07e2cb1d4dfeffc)
+built with the native Cranelift backend. Put that compiler on your `PATH` as
+`fe`. Each ingot has its own `fe.toml` and can be used through a relative
 path dependency.
 
 | Ingot | Purpose |
@@ -29,9 +28,9 @@ dependency unchanged.
 
 ```sh
 python3 evm_history/prepare.py
-for ingot in units playback evm_history; do fe-exp fmt --check "$ingot"; done
-fe-exp check --backend native .
-fe-exp test --backend native .
+for ingot in units playback evm_history; do fe fmt --check "$ingot"; done
+fe check --backend native .
+fe test --backend native .
 ```
 
 `units::format_units(value, decimals)` accepts a `u256` and up to 78 decimal
@@ -49,6 +48,6 @@ let shown = format_units(raw, 5).unwrap() // "1.234"
 `playback::Transport` stores a timeline cursor and playback state. A caller
 supplies the current monotonic time in milliseconds and the current item count.
 Its `tick` method returns whether the cursor advanced. Time moving backward
-resynchronizes the clock; a shrinking or empty timeline clamps the cursor.
+resynchronizes the clock. A shrinking or empty timeline clamps the cursor.
 
 The repository is licensed under [Apache-2.0](LICENSE).

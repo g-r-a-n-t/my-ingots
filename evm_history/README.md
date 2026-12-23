@@ -74,13 +74,13 @@ The first second of each interval uses its new rules.
 
 ## Validation
 
-Run `fe-exp test --backend native --ingot evm_history .` at the repository root.
+Run `fe test --backend native --ingot evm_history .` at the repository root.
 The workspace README records the compiler version. To run the engine suites,
 change to `target/fevm` and run the following commands.
 
 ```sh
 for ingot in fevm fevm_precompiles fevm_chain; do
-  fe-exp test --backend native -O 0 --grouped --jobs 1 --ingot "$ingot" .
+  fe test --backend native -O 0 --grouped --jobs 1 --ingot "$ingot" .
 done
 ```
 
